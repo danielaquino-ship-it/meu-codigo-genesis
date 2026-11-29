@@ -74,17 +74,25 @@
 
   let config = Object.assign({
     theme: 'deepspace',
+    customArgb: { c1: '#ff0080', c2: '#7928ca', c3: '#00dfd8', alpha: 100, angle: 135 },
     showClock: true,
+    intMinimized: false,
+    autoEnter: false,
     apiUrl: 'https://api.groq.com/openai/v1/chat/completions',
     apiKey: '',
     model: 'openai/gpt-oss-20b'
   }, JSON.parse(localStorage.getItem(CFG_KEY) || '{}'));
+
+  if (!config.customArgb) {
+    config.customArgb = { c1: '#ff0080', c2: '#7928ca', c3: '#00dfd8', alpha: 100, angle: 135 };
+  }
 
   let interactions = JSON.parse(localStorage.getItem(TODAY_KEY) || '{}');
   let adjustments = Object.assign({ chatOffset: 0, voiceOffset: 0 }, JSON.parse(localStorage.getItem(ADJ_KEY) || '{}'));
   let cachedMetrics = JSON.parse(localStorage.getItem(METRICS_KEY) || '{"updatedAt":null,"points":null,"items":[]}');
   let menuOpen = false;
   let pipLoaded = false;
+  let lastAutoClickTs = 0;
 
   const saveConfig = () => localStorage.setItem(CFG_KEY, JSON.stringify(config));
   const saveInteractions = () => localStorage.setItem(TODAY_KEY, JSON.stringify(interactions));
@@ -92,6 +100,37 @@
   const saveMetrics = () => localStorage.setItem(METRICS_KEY, JSON.stringify(cachedMetrics));
 
   // ===== PRIVACIDADE E UTILITÁRIOS =====
+  const hexToRgba = (hex, alphaPct = 100) => {
+    const clean = (hex || '#38bdf8').replace('#', '');
+    const full = clean.length === 3 ? clean.split('').map(c => c + c).join('') : clean;
+    const n = parseInt(full, 16);
+    const r = (n >> 16) & 255;
+    const g = (n >> 8) & 255;
+    const b = n & 255;
+    const a = Math.max(0.2, Math.min(1, (alphaPct || 100) / 100));
+    return `rgba(${r}, ${g}, ${b}, ${a.toFixed(2)})`;
+  };
+
+  const buildCustomArgbTheme = () => {
+    const a = config.customArgb || { c1: '#ff0080', c2: '#7928ca', c3: '#00dfd8', alpha: 100, angle: 135 };
+    const r1 = hexToRgba(a.c1, a.alpha);
+    const r2 = hexToRgba(a.c2, a.alpha);
+    const r3 = hexToRgba(a.c3, a.alpha);
+    return {
+      name: 'ARGB Custom',
+      desc: 'Seu degradê personalizado',
+      bg: '#0c0d12',
+      surface: '#151720',
+      border: '#2c3040',
+      text: '#f4f6fb',
+      muted: '#9ca3b8',
+      grad: `linear-gradient(${a.angle || 135}deg, ${r1}, ${r2}, ${r3}, ${r1})`,
+      accent: a.c3 || a.c1 || '#38bdf8',
+      success: '#22c55e',
+      danger: '#f43f5e'
+    };
+  };
+
   const hashStr = (str) => {
     let h = 2166136261;
     for (let i = 0; i < str.length; i++) {
@@ -380,6 +419,48 @@
     return { key: newKey, rec: interactions[newKey] };
   };
 
+  // ===== AUTO-ENTRAR EM CONVERSAS NÃO CONTADAS =====
+  const isRosterCardAlreadyCounted = (card) => {
+    const badge = card.querySelector('.gc-pro-card-timer');
+    if (badge && badge.textContent.trim() === '✓') return true;
+
+    const cardUuid = extractConversationUuid(card, null);
+    if (cardUuid) {
+      const rec = Object.values(interactions).find(r => r.convUuid === cardUuid);
+      if (rec && rec.counted) return true;
+    }
+
+    const txt = (card.textContent || '').toLowerCase().replace(/\s+/g, ' ');
+    return Object.values(interactions).some((r) => {
+      if (!r.counted) return false;
+      const hint = (r.rawName || r.name || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      return hint.length >= 4 && txt.includes(hint.slice(0, 14));
+    });
+  };
+
+  const tryAutoEnterUncounted = (currentRec) => {
+    if (!config.autoEnter) return;
+    if (currentRec && !currentRec.counted) return;
+
+    const now = Date.now();
+    if (now - lastAutoClickTs < 2500) return;
+
+    const list = document.querySelector('.acd-interactions-list .interactions');
+    if (!list) return;
+
+    const cards = Array.from(list.children).filter(el => el.offsetParent !== null);
+    for (const card of cards) {
+      const isSelected = card.getAttribute('aria-selected') === 'true' || card.classList.contains('selected') || card.classList.contains('active');
+      if (isSelected) continue;
+      if (!isRosterCardAlreadyCounted(card)) {
+        const clickable = card.querySelector('a, button, [role="button"], [tabindex]') || card;
+        clickable.click();
+        lastAutoClickTs = now;
+        break;
+      }
+    }
+  };
+
   // ===== INJEÇÃO 1: CRONÔMETRO PEQUENO NO CARD LATERAL =====
   const updateCardTimerBadge = (card, rec) => {
     if (!card) return;
@@ -543,9 +624,26 @@
       .panel.open { display: flex; }
       #panel-int, #panel-pip, #panel-met { resize: both; }
       #panel-ai { height: auto; max-height: 620px; width: 380px; }
-      #panel-vis, #panel-cfg { height: auto; width: 320px; }
+      #panel-vis { height: auto; max-height: 580px; width: 330px; }
+      #panel-cfg { height: auto; width: 320px; }
       #panel-pip { width: 460px; height: 420px; }
       #panel-met { width: 390px; height: 500px; }
+
+      /* MODO MINIMIZADO DO PAINEL DE INTERAÇÕES */
+      #panel-int.minimized {
+        width: 228px !important; height: auto !important;
+        min-width: 0 !important; min-height: 0 !important; resize: none !important;
+      }
+      #panel-int.minimized .int-full { display: none !important; }
+      .int-mini { display: none; grid-template-columns: 1fr 1fr; gap: 8px; }
+      #panel-int.minimized .int-mini { display: grid; }
+      .mini-box {
+        background: var(--surface); border: 1px solid var(--border); border-radius: 9px;
+        padding: 8px 6px; display: flex; flex-direction: column; align-items: center; gap: 3px;
+      }
+      .mini-box.primary { border-color: var(--accent); }
+      .mini-val { font-size: 18px; font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; line-height: 1; }
+      .mini-lbl { font-size: 9.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
 
       .p-head {
         display: flex; justify-content: space-between; align-items: center; flex-shrink: 0;
@@ -667,6 +765,32 @@
       .rec-status.active { border-color: var(--danger); color: var(--text); }
       .rec-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); display: inline-block; margin-right: 5px; animation: recBlink 1s infinite; }
 
+      /* ARGB CUSTOM STUDIO */
+      .argb-box {
+        background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+        padding: 10px 11px; display: flex; flex-direction: column; gap: 9px;
+      }
+      .argb-box.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+      .argb-colors { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+      .argb-pick {
+        display: flex; flex-direction: column; align-items: center; gap: 4px;
+        font-size: 10px; color: var(--muted);
+      }
+      .argb-pick input[type="color"] {
+        width: 100%; height: 28px; padding: 2px; border-radius: 6px;
+        border: 1px solid var(--border); background: var(--bg); cursor: pointer;
+      }
+      .argb-slider-row {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        font-size: 11px; color: var(--muted);
+      }
+      .argb-slider-row input[type="range"] {
+        flex: 1; padding: 0; accent-color: var(--accent); cursor: pointer;
+      }
+      .argb-preview {
+        height: 16px; border-radius: 99px; border: 1px solid rgba(255,255,255,.22);
+      }
+
       /* CONFIGURAÇÕES */
       .cfg-group {
         background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
@@ -686,6 +810,7 @@
       .btn:hover { opacity: .9; }
       .btn.sec { background: var(--surface); color: var(--text); border: 1px solid var(--border); text-shadow: none; }
       .btn.sec:hover { border-color: var(--accent); }
+      .btn.sec.on { border-color: var(--accent); color: var(--accent); box-shadow: 0 0 8px rgba(56,189,248,.25); }
       .btn.rec { background: var(--danger); text-shadow: none; }
       .btn.sm { padding: 5px 9px; font-size: 11px; }
       .row { display: flex; gap: 6px; align-items: center; flex-shrink: 0; flex-wrap: wrap; }
@@ -719,17 +844,31 @@
     <div id="panel-int" class="panel open" style="bottom: 88px; right: 22px;">
       <div class="p-head anim-grad" data-drag="panel-int">
         <span class="p-title">Interações</span>
-        <button class="p-close" data-toggle="panel-int">✕</button>
+        <div class="p-head-actions">
+          <button id="btn-int-min" class="p-icon-btn" title="Minimizar / Expandir">—</button>
+          <button class="p-close" data-toggle="panel-int">✕</button>
+        </div>
       </div>
       <div class="p-body">
-        <div class="status-box">
+        <div class="int-mini">
+          <div class="mini-box primary">
+            <span id="mini-total" class="mini-val">0</span>
+            <span class="mini-lbl">Interações</span>
+          </div>
+          <div class="mini-box">
+            <span id="mini-tma" class="mini-val">00:00</span>
+            <span class="mini-lbl">TMA</span>
+          </div>
+        </div>
+
+        <div class="status-box int-full">
           <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:230px;">
             <span id="live-dot" class="dot"></span><span id="live-label">Aguardando conversa...</span>
           </div>
           <strong id="live-timer">00:00</strong>
         </div>
 
-        <div class="stats-grid">
+        <div class="stats-grid int-full">
           <div class="stat-sq primary">
             <span id="sq-total" class="num">0</span>
             <span class="lbl">Total</span>
@@ -744,7 +883,7 @@
           </div>
         </div>
 
-        <div class="tma-box" title="(Fala/Interação + Espera/Hold + Tabulação pós-atendimento) ÷ Total de atendimentos finalizados">
+        <div class="tma-box int-full" title="(Fala/Interação + Espera/Hold + Tabulação pós-atendimento) ÷ Total de atendimentos finalizados">
           <div>
             <span class="tma-lbl">TMA Calculado</span>
             <small id="tma-sub" class="note" style="display:block;font-size:10px;">0 atendimentos finalizados</small>
@@ -752,12 +891,13 @@
           <strong id="tma-val" class="tma-num">00:00</strong>
         </div>
 
-        <div id="int-list" class="list"></div>
+        <div id="int-list" class="list int-full"></div>
 
-        <div class="row" style="justify-content: space-between; border-top: 1px solid var(--border); padding-top: 8px;">
+        <div class="row int-full" style="justify-content: space-between; border-top: 1px solid var(--border); padding-top: 8px;">
           <div class="row">
             <button id="btn-open-pip" class="btn anim-grad sm">Dash PIP</button>
             <button class="btn sec sm" data-toggle="panel-met">Métricas</button>
+            <button id="btn-auto-enter" class="btn sec sm" title="Entrar automaticamente nas conversas ainda não contadas">🤖 Auto: OFF</button>
           </div>
           <button id="btn-clear-int" class="btn sec sm">Zerar Dia</button>
         </div>
@@ -795,7 +935,7 @@
       </div>
     </div>
 
-    <!-- PAINEL: ADA IA (RESUMO OBJETIVO) -->
+    <!-- PAINEL: ADA IA -->
     <div id="panel-ai" class="panel" style="bottom: 88px; right: 386px;">
       <div class="p-head anim-grad" data-drag="panel-ai">
         <span class="p-title">✨ ADA IA • Resumo</span>
@@ -828,13 +968,46 @@
       </div>
     </div>
 
-    <!-- PAINEL: VISUAIS -->
-    <div id="panel-vis" class="panel" style="bottom: 240px; right: 82px;">
+    <!-- PAINEL: VISUAIS + ARGB CUSTOM -->
+    <div id="panel-vis" class="panel" style="bottom: 140px; right: 82px;">
       <div class="p-head anim-grad" data-drag="panel-vis">
         <span class="p-title">🎨 Visuais Tecnológicos</span>
         <button class="p-close" data-toggle="panel-vis">✕</button>
       </div>
-      <div class="p-body" id="theme-list"></div>
+      <div class="p-body">
+        <div id="theme-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+
+        <!-- ARGB CUSTOM -->
+        <div id="argb-box" class="argb-box">
+          <div class="row" style="justify-content:space-between;">
+            <div>
+              <strong style="font-size:12px;">🌈 ARGB Custom</strong>
+              <div class="note">Monte seu próprio degradê</div>
+            </div>
+            <button id="btn-argb-use" class="btn sec sm">Ativar</button>
+          </div>
+
+          <div class="argb-colors">
+            <label class="argb-pick">Cor 1<input id="argb-c1" type="color" /></label>
+            <label class="argb-pick">Cor 2<input id="argb-c2" type="color" /></label>
+            <label class="argb-pick">Cor 3<input id="argb-c3" type="color" /></label>
+          </div>
+
+          <div class="argb-slider-row">
+            <span>Alpha (A)</span>
+            <input id="argb-alpha" type="range" min="20" max="100" value="100" />
+            <strong id="argb-alpha-val" style="min-width:34px;text-align:right;">100%</strong>
+          </div>
+
+          <div class="argb-slider-row">
+            <span>Ângulo</span>
+            <input id="argb-angle" type="range" min="0" max="360" value="135" />
+            <strong id="argb-angle-val" style="min-width:34px;text-align:right;">135°</strong>
+          </div>
+
+          <div id="argb-preview" class="argb-preview anim-grad"></div>
+        </div>
+      </div>
     </div>
 
     <!-- PAINEL: CONFIGURAÇÕES (ENGRENAGEM) -->
@@ -859,6 +1032,14 @@
           <div class="row" style="justify-content: space-between;">
             <span id="cfg-msg" class="note">O Total soma Chat + Voz.</span>
             <button id="btn-cfg-apply" class="btn anim-grad sm">Aplicar</button>
+          </div>
+        </div>
+
+        <div class="cfg-group">
+          <span class="cfg-title">Automação de Conversas</span>
+          <div class="row" style="justify-content: space-between;">
+            <span class="note">Entrar só nas não contadas</span>
+            <button id="btn-cfg-auto" class="btn sec sm">Desativado</button>
           </div>
         </div>
 
@@ -940,6 +1121,43 @@
     fabStack.classList.toggle('open', menuOpen);
   });
 
+  // ===== MINIMIZAR PAINEL DE INTERAÇÕES =====
+  const panelInt = shadow.getElementById('panel-int');
+  const btnIntMin = shadow.getElementById('btn-int-min');
+
+  const applyMinimizedState = () => {
+    panelInt.classList.toggle('minimized', !!config.intMinimized);
+    btnIntMin.textContent = config.intMinimized ? '▢' : '—';
+    btnIntMin.title = config.intMinimized ? 'Expandir painel' : 'Minimizar (apenas Interações e TMA)';
+  };
+
+  btnIntMin.onclick = () => {
+    config.intMinimized = !config.intMinimized;
+    saveConfig();
+    applyMinimizedState();
+  };
+
+  // ===== AUTO-ENTRAR (TOGGLE) =====
+  const btnAutoEnter = shadow.getElementById('btn-auto-enter');
+  const btnCfgAuto = shadow.getElementById('btn-cfg-auto');
+
+  const syncAutoEnterUI = () => {
+    const on = !!config.autoEnter;
+    btnAutoEnter.textContent = on ? '🤖 Auto: ON' : '🤖 Auto: OFF';
+    btnAutoEnter.classList.toggle('on', on);
+    btnCfgAuto.textContent = on ? 'Ativado' : 'Desativado';
+    btnCfgAuto.classList.toggle('on', on);
+  };
+
+  const toggleAutoEnter = () => {
+    config.autoEnter = !config.autoEnter;
+    saveConfig();
+    syncAutoEnterUI();
+  };
+
+  btnAutoEnter.onclick = toggleAutoEnter;
+  btnCfgAuto.onclick = toggleAutoEnter;
+
   // ===== TOGGLE INDEPENDENTE DOS PAINÉIS =====
   const togglePanelById = (id) => {
     const panel = shadow.getElementById(id);
@@ -970,6 +1188,7 @@
     shadow.getElementById('cfg-voice-num').value = Math.max(0, auto.voice + (adjustments.voiceOffset || 0));
     shadow.getElementById('btn-toggle-clock').textContent = config.showClock ? 'Ocultar' : 'Mostrar';
     clockEl.classList.toggle('hidden', !config.showClock);
+    syncAutoEnterUI();
   };
 
   shadow.getElementById('btn-cfg-apply').onclick = () => {
@@ -1058,10 +1277,39 @@
 
   shadow.getElementById('btn-met-sync').onclick = () => syncMetricsAPI();
 
-  // ===== TEMAS =====
+  // ===== TEMAS + ARGB CUSTOM =====
+  const argbBox = shadow.getElementById('argb-box');
+  const argbC1 = shadow.getElementById('argb-c1');
+  const argbC2 = shadow.getElementById('argb-c2');
+  const argbC3 = shadow.getElementById('argb-c3');
+  const argbAlpha = shadow.getElementById('argb-alpha');
+  const argbAngle = shadow.getElementById('argb-angle');
+  const argbAlphaVal = shadow.getElementById('argb-alpha-val');
+  const argbAngleVal = shadow.getElementById('argb-angle-val');
+  const argbPreview = shadow.getElementById('argb-preview');
+  const btnArgbUse = shadow.getElementById('btn-argb-use');
+
+  const syncArgbControls = () => {
+    const a = config.customArgb;
+    argbC1.value = a.c1;
+    argbC2.value = a.c2;
+    argbC3.value = a.c3;
+    argbAlpha.value = a.alpha;
+    argbAngle.value = a.angle;
+    argbAlphaVal.textContent = `${a.alpha}%`;
+    argbAngleVal.textContent = `${a.angle}°`;
+    const ct = buildCustomArgbTheme();
+    argbPreview.style.background = ct.grad;
+    argbPreview.style.backgroundSize = '260% 260%';
+    const isCustom = config.theme === 'custom';
+    argbBox.classList.toggle('selected', isCustom);
+    btnArgbUse.textContent = isCustom ? 'Ativo ✓' : 'Ativar';
+    btnArgbUse.classList.toggle('on', isCustom);
+  };
+
   const applyTheme = (key) => {
-    const t = THEMES[key] || THEMES.deepspace;
-    config.theme = key;
+    const t = key === 'custom' ? buildCustomArgbTheme() : (THEMES[key] || THEMES.deepspace);
+    config.theme = key === 'custom' ? 'custom' : (THEMES[key] ? key : 'deepspace');
     saveConfig();
     const s = host.style;
     s.setProperty('--bg', t.bg);
@@ -1074,6 +1322,7 @@
     s.setProperty('--success', t.success);
     s.setProperty('--danger', t.danger);
     renderThemes();
+    syncArgbControls();
   };
 
   const renderThemes = () => {
@@ -1093,6 +1342,22 @@
     });
   };
 
+  const onArgbChange = () => {
+    config.customArgb = {
+      c1: argbC1.value,
+      c2: argbC2.value,
+      c3: argbC3.value,
+      alpha: parseInt(argbAlpha.value, 10) || 100,
+      angle: parseInt(argbAngle.value, 10) || 135
+    };
+    applyTheme('custom');
+  };
+
+  [argbC1, argbC2, argbC3, argbAlpha, argbAngle].forEach(el => {
+    el.addEventListener('input', onArgbChange);
+  });
+  btnArgbUse.onclick = () => applyTheme('custom');
+
   // ===== RENDERIZAÇÃO DE INTERAÇÕES + TMA =====
   const renderInteractions = () => {
     const auto = getAutoCounts();
@@ -1103,12 +1368,15 @@
     shadow.getElementById('sq-total').textContent = total;
     shadow.getElementById('sq-chat').textContent = chats;
     shadow.getElementById('sq-voice').textContent = voices;
+    shadow.getElementById('mini-total').textContent = total;
 
     const finalizedForTma = Object.values(interactions).filter(v => v.tmaFinalized && (v.tmaSeconds || 0) >= 10);
     const totalTmaSec = finalizedForTma.reduce((acc, v) => acc + (v.tmaSeconds || 0), 0);
     const avgTma = finalizedForTma.length ? Math.round(totalTmaSec / finalizedForTma.length) : 0;
+    const tmaStr = fmtTime(avgTma);
 
-    shadow.getElementById('tma-val').textContent = fmtTime(avgTma);
+    shadow.getElementById('tma-val').textContent = tmaStr;
+    shadow.getElementById('mini-tma').textContent = tmaStr;
     shadow.getElementById('tma-sub').textContent = `${finalizedForTma.length} ${finalizedForTma.length === 1 ? 'atendimento finalizado' : 'atendimentos finalizados'}`;
 
     const valid = Object.entries(interactions).filter(([, v]) => v.counted);
@@ -1141,7 +1409,7 @@
     }
   };
 
-  // ===== MONITORAMENTO (1s): RELÓGIO + INTERAÇÕES + TMA =====
+  // ===== MONITORAMENTO (1s): RELÓGIO + INTERAÇÕES + TMA + AUTO-ENTRAR =====
   const updateClock = () => {
     clockTimeEl.textContent = new Date().toLocaleTimeString('pt-BR', {
       hour: '2-digit', minute: '2-digit', second: '2-digit'
@@ -1172,35 +1440,36 @@
     const tmr = shadow.getElementById('live-timer');
 
     let activeKey = null;
+    let currentRec = null;
 
     if (active) {
       const resolved = resolveInteractionRecord(active);
       activeKey = resolved.key;
-      const rec = resolved.rec;
+      currentRec = resolved.rec;
 
-      rec.name = active.name;
-      rec.rawName = active.rawName || rec.rawName;
-      rec.lastSeenTs = Date.now();
+      currentRec.name = active.name;
+      currentRec.rawName = active.rawName || currentRec.rawName;
+      currentRec.lastSeenTs = Date.now();
 
-      if (!rec.counted) {
-        rec.seconds += 1;
-        if (rec.seconds >= THRESHOLD_SEC) {
-          rec.counted = true;
-          rec.countedAt = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-          rec.countedTs = Date.now();
+      if (!currentRec.counted) {
+        currentRec.seconds += 1;
+        if (currentRec.seconds >= THRESHOLD_SEC) {
+          currentRec.counted = true;
+          currentRec.countedAt = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+          currentRec.countedTs = Date.now();
         }
       }
 
-      updateCardTimerBadge(active.card, rec);
+      updateCardTimerBadge(active.card, currentRec);
 
       dot.classList.add('live');
-      if (rec.counted) {
+      if (currentRec.counted) {
         lbl.textContent = `${active.channel === 'voice' ? '📞' : '💬'} ${active.name}`;
         tmr.textContent = '✓';
         tmr.classList.add('done');
       } else {
         lbl.textContent = `${active.channel === 'voice' ? '📞' : '💬'} ${active.name}`;
-        tmr.textContent = fmtTime(rec.seconds);
+        tmr.textContent = fmtTime(currentRec.seconds);
         tmr.classList.remove('done');
       }
     } else {
@@ -1228,6 +1497,7 @@
       }
     });
 
+    tryAutoEnterUncounted(currentRec);
     saveInteractions();
     renderInteractions();
   }, 1000);
@@ -1489,6 +1759,7 @@
 
   // ===== INICIALIZAÇÃO =====
   applyTheme(config.theme);
+  applyMinimizedState();
   updateClock();
   syncConfigInputs();
   renderInteractions();
