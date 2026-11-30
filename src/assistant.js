@@ -28,7 +28,7 @@
   const ACTIVITY_COOLDOWN_SEC = 4; // 4s sem clicar/digitar para começar a contar os 25s
   const AUTO_IDLE_SEC = 25; // 25s de espera após a carência de 4s
   const RELOAD_GRACE_MS = 20 * 60 * 1000; // 20 min de tolerância para reabrir sessão após F5
-  const GENERIC_NAMES = new Set(['', 'cliente', 'visitante', 'interacao', 'usuario', 'desconhecido', 'anonimo']);
+  const GENERIC_NAME_RE = /^(cliente(\s+anonimo)?|anonimo|visitante|interacao|usuario|desconhecido|sem\s+nome|nao\s+identificado)$/i;
   const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
   const DASH_PIP_URL = 'https://script.google.com/a/macros/grupobrisanet.com.br/s/AKfycbysdYRZyX0strR8XbMVoc2UEKB6mHGzD8iugx1-O8_NFRkZJeiiulLpIlv4gA1fANp2/exec';
 
@@ -279,7 +279,7 @@
 
   const normalizeText = (str) => (str || '')
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase().replace(/\s+/g, ' ').trim();
+    .toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
 
   const extractPhoneDigits = (text) => {
     const m = (text || '').match(/(?:\+?55\s?)?(?:\(?\d{2}\)?\s?)?(?:9\d{4}|\d{4})-?\d{4}/);
@@ -291,7 +291,7 @@
   const buildClientKey = (rawName, phoneDigits) => {
     if (phoneDigits) return `tel:${phoneDigits}`;
     const norm = normalizeText(rawName);
-    if (norm.length >= 3 && !GENERIC_NAMES.has(norm)) return `name:${norm}`;
+    if (norm.length >= 3 && !GENERIC_NAME_RE.test(norm)) return `name:${norm}`;
     return null;
   };
 
@@ -446,7 +446,6 @@
     }
   };
 
-  // Apoio via Analytics Interactions (mesma fonte da página #/analytics/agents/interactions/me)
   const renderAnalyticsSupport = () => {
     const el = shadow.getElementById('analytics-support-lbl');
     if (!el) return;
@@ -531,15 +530,13 @@
           }
         }
 
-        // Apenas apoio: filtra conversas com >= 1m 10s (70s) no Analytics do Genesys
         if (interactMs >= CHECKMARK_THRESHOLD_MS) {
           if (isVoice) voiceCount += 1;
           else chatCount += 1;
 
-          // Enriquece registro local já existente (sem nunca forçar counted = true se não ficou 1m10s dentro da conversa)
           const cid = (conv.conversationId || '').toLowerCase();
           if (cid) {
-            const localRec = interactions[`id:${cid}`] || Object.values(interactions).find(r => (r.interactionId || r.convUuid) === cid);
+            const localRec = interactions[`url:${cid}`] || interactions[`id:${cid}`] || Object.values(interactions).find(r => (r.interactionId || r.convUuid) === cid);
             if (localRec && !localRec.tmaFinalized && conv.conversationEnd) {
               const cStart = conv.conversationStart ? Date.parse(conv.conversationStart) : localRec.creationTime;
               const cEnd = Date.parse(conv.conversationEnd);
@@ -566,7 +563,7 @@
     }
   };
 
-  // ===== MOTOR DE CONTAGEM V4 (DEDUPLICAÇÃO POR INTERACTION_ID + CLIENT_KEY + F5 PROOF) =====
+  // ===== MOTOR DE CONTAGEM POR URL (RETORNO DE HIBERNAÇÃO = ↺ SEM DUPLICAR) =====
   const isCardSelected = (card) => {
     if (!card) return false;
     return (
@@ -577,26 +574,38 @@
     );
   };
 
-  const extractInteractionId = (card, isSelected) => {
+  const extractInteractionUrlKey = (card, isSelected) => {
+    // 1) Tenta UUID nos atributos do card
     if (card) {
       for (const attr of Array.from(card.attributes || [])) {
         if (/conv|interaction|id/i.test(attr.name)) {
           const m = (attr.value || '').match(UUID_RE);
-          if (m) return m[0].toLowerCase();
+          if (m) return { urlKey: `url:${m[0].toLowerCase()}`, interactionId: m[0].toLowerCase(), rawUrl: null };
         }
       }
       const nested = card.querySelector('[data-conversation-id], [data-interaction-id]');
       if (nested) {
         const v = nested.getAttribute('data-conversation-id') || nested.getAttribute('data-interaction-id') || '';
         const m = v.match(UUID_RE);
-        if (m) return m[0].toLowerCase();
+        if (m) return { urlKey: `url:${m[0].toLowerCase()}`, interactionId: m[0].toLowerCase(), rawUrl: null };
       }
     }
+
+    // 2) Quando selecionada, lê diretamente da URL da página (fonte mais precisa do Genesys)
     if (isSelected) {
-      const fromUrl = (window.location.hash + ' ' + window.location.pathname).match(UUID_RE);
-      if (fromUrl) return fromUrl[0].toLowerCase();
+      const fullUrl = window.location.href;
+      const hashPath = (window.location.hash || '') + ' ' + (window.location.pathname || '');
+      const m = hashPath.match(UUID_RE);
+      if (m) {
+        return { urlKey: `url:${m[0].toLowerCase()}`, interactionId: m[0].toLowerCase(), rawUrl: fullUrl };
+      }
+      const cleanHash = (window.location.hash || '').split('?')[0].trim();
+      if (/interaction|conversation|chat|call/i.test(cleanHash) && cleanHash.length > 15) {
+        return { urlKey: `url:${cleanHash.toLowerCase()}`, interactionId: null, rawUrl: fullUrl };
+      }
     }
-    return null;
+
+    return { urlKey: null, interactionId: null, rawUrl: null };
   };
 
   const extractCardData = (card) => {
@@ -615,15 +624,15 @@
     }
     if (!rawName) {
       const details = card.querySelector('.int-details');
-      rawName = (details ? details.textContent : card.textContent || '').replace(/✓|\b\d{2}:\d{2}\b/g, '').trim().split('\n')[0].trim().slice(0, 40);
+      rawName = (details ? details.textContent : card.textContent || '').replace(/✓|↺|\b\d{2}:\d{2}\b/g, '').trim().split('\n')[0].trim().slice(0, 40);
     }
 
     const phoneDigits = extractPhoneDigits(rawName) || extractPhoneDigits(card.textContent);
-    const interactionId = extractInteractionId(card, isSelected);
+    const { urlKey, interactionId, rawUrl } = extractInteractionUrlKey(card, isSelected);
     const clientKey = buildClientKey(rawName, phoneDigits);
     const name = scrubPII(rawName) || 'Interação';
 
-    return { card, isSelected, channel, rawName, name, phoneDigits, interactionId, clientKey };
+    return { card, isSelected, channel, rawName, name, phoneDigits, urlKey, interactionId, rawUrl, clientKey };
   };
 
   const hasPreviousCompletedForClient = (clientKey, excludeKey) => {
@@ -635,57 +644,86 @@
     });
   };
 
-  const resolveInteractionRecord = (info, now) => {
+  const resolveInteractionRecord = (info, now, usedKeys, mountedKeys) => {
+    // 0) Se temos a URL exata da conversa, ela é a fonte máxima da verdade
+    if (info.urlKey) {
+      const existingByUrl = interactions[info.urlKey]
+        || (info.interactionId ? interactions[`id:${info.interactionId}`] : null);
+      const existingKey = interactions[info.urlKey]
+        ? info.urlKey
+        : (info.interactionId && interactions[`id:${info.interactionId}`] ? `id:${info.interactionId}` : null);
+
+      if (existingByUrl && existingKey && !usedKeys.has(existingKey)) {
+        const cardPrevKey = info.card?.dataset.gcProKey;
+
+        // Se o card tinha uma chave temporária (criada antes de clicar) diferente da URL real, remove a temporária
+        if (cardPrevKey && cardPrevKey !== existingKey && cardPrevKey.startsWith('tmp:') && interactions[cardPrevKey]) {
+          delete interactions[cardPrevKey];
+        }
+
+        // RETORNO DE HIBERNAÇÃO / MESMA URL: já estava finalizada e contabilizada antes -> marca com ↺ e não duplica
+        if (existingByUrl.tmaFinalized && existingByUrl.counted) {
+          existingByUrl.isReturnedUrl = true;
+        }
+
+        if (info.rawUrl) existingByUrl.interactionUrl = info.rawUrl;
+        if (info.interactionId && !existingByUrl.interactionId) existingByUrl.interactionId = info.interactionId;
+        if (info.card) info.card.dataset.gcProKey = existingKey;
+        return { key: existingKey, rec: existingByUrl };
+      }
+
+      // Se o card estava com chave temporária (tmp:) e agora descobrimos a URL real -> promove para urlKey
+      const cardPrevKey = info.card?.dataset.gcProKey;
+      if (cardPrevKey && cardPrevKey.startsWith('tmp:') && interactions[cardPrevKey] && !usedKeys.has(info.urlKey)) {
+        const promoted = interactions[cardPrevKey];
+        delete interactions[cardPrevKey];
+        promoted.interactionId = info.interactionId || promoted.interactionId;
+        promoted.interactionUrl = info.rawUrl || promoted.interactionUrl;
+        interactions[info.urlKey] = promoted;
+        if (info.card) info.card.dataset.gcProKey = info.urlKey;
+        return { key: info.urlKey, rec: promoted };
+      }
+    }
+
+    // 1) Vínculo direto já salvo neste card DOM
     if (info.card && info.card.dataset.gcProKey && interactions[info.card.dataset.gcProKey]) {
       const k = info.card.dataset.gcProKey;
-      const rec = interactions[k];
-      if (info.interactionId && !rec.interactionId) rec.interactionId = info.interactionId;
-      if (!rec.creationTime) rec.creationTime = now - ((rec.tmaSeconds || 0) * 1000);
-      return { key: k, rec };
-    }
-
-    if (info.interactionId) {
-      const exactKey = `id:${info.interactionId}`;
-      if (interactions[exactKey]) {
-        const rec = interactions[exactKey];
+      if (!usedKeys.has(k)) {
+        const rec = interactions[k];
         if (!rec.creationTime) rec.creationTime = now - ((rec.tmaSeconds || 0) * 1000);
-        if (info.card) info.card.dataset.gcProKey = exactKey;
-        return { key: exactKey, rec };
-      }
-      const byId = Object.entries(interactions).find(([, r]) => (r.interactionId || r.convUuid) === info.interactionId);
-      if (byId) {
-        if (!byId[1].creationTime) byId[1].creationTime = now - ((byId[1].tmaSeconds || 0) * 1000);
-        if (info.card) info.card.dataset.gcProKey = byId[0];
-        return { key: byId[0], rec: byId[1] };
+        return { key: k, rec };
       }
     }
 
-    if (info.clientKey) {
+    // 2) Reconciliação pós-F5 por clientKey (SOMENTE se a chave NÃO estiver em uso por outro card montado)
+    if (info.clientKey && !info.urlKey) {
       const candidates = Object.entries(interactions)
-        .filter(([, r]) => {
+        .filter(([k, r]) => {
+          if (usedKeys.has(k) || mountedKeys.has(k)) return false;
           if (r.channel !== info.channel || r.clientKey !== info.clientKey) return false;
-          if (info.interactionId && r.interactionId && info.interactionId !== r.interactionId) return false;
           return !r.tmaFinalized || (now - (r.lastSeenTs || 0) <= RELOAD_GRACE_MS);
         })
         .sort((a, b) => (b[1].lastSeenTs || 0) - (a[1].lastSeenTs || 0));
 
       if (candidates.length) {
         const [foundKey, foundRec] = candidates[0];
-        if (info.interactionId && !foundRec.interactionId) foundRec.interactionId = info.interactionId;
         if (!foundRec.creationTime) foundRec.creationTime = now - ((foundRec.tmaSeconds || 0) * 1000);
         if (info.card) info.card.dataset.gcProKey = foundKey;
         return { key: foundKey, rec: foundRec };
       }
     }
 
-    const newKey = info.interactionId
-      ? `id:${info.interactionId}`
-      : `tmp:${info.channel}:${info.clientKey || 'anon'}:${now}`;
+    // 3) Novo registro independente (usa urlKey se disponível; senão tmp: com sufixo único)
+    const rand = Math.random().toString(36).slice(2, 6);
+    const newKey = (info.urlKey && !interactions[info.urlKey])
+      ? info.urlKey
+      : `tmp:${info.channel}:${info.clientKey || 'anon'}:${now}:${rand}`;
 
     const isRecurrence = hasPreviousCompletedForClient(info.clientKey, newKey);
 
     interactions[newKey] = {
       interactionId: info.interactionId || null,
+      interactionUrl: info.rawUrl || null,
       clientKey: info.clientKey || null,
       phoneNumber: info.phoneDigits || 'N/A',
       name: info.name,
@@ -696,6 +734,7 @@
       activeDurationMs: 0,
       seconds: 0,
       counted: false,
+      isReturnedUrl: false,
       countedAt: null,
       countedTs: 0,
       lastSeenTs: now,
@@ -712,8 +751,10 @@
   // ===== AUTO-ENTRAR INTELIGENTE (TRAVA DE MENU + 4s CARÊNCIA + 25s ESPERA + EXCEÇÃO RECÉM-CAÍDA) =====
   const isRosterCardAlreadyCounted = (card) => {
     const badge = card.querySelector('.gc-pro-card-timer');
-    if (badge && badge.textContent.trim() === '✓') return true;
-    if (card.dataset.gcProKey && interactions[card.dataset.gcProKey]?.counted) return true;
+    const txt = badge ? badge.textContent.trim() : '';
+    if (txt === '✓' || txt === '↺') return true;
+    const rec = card.dataset.gcProKey ? interactions[card.dataset.gcProKey] : null;
+    if (rec && (rec.counted || rec.isReturnedUrl)) return true;
     return false;
   };
 
@@ -748,7 +789,7 @@
 
     if (!uncountedOtherCards.length) return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
 
-    if (currentRec && !currentRec.counted) {
+    if (currentRec && !currentRec.counted && !currentRec.isReturnedUrl) {
       return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
     }
 
@@ -762,7 +803,7 @@
     }
 
     const freshCard = uncountedOtherCards.find(c => c.dataset.gcProJustArrived === '1');
-    const allOthersCounted = uncountedOtherCards.length === 1 && (!currentRec || currentRec.counted);
+    const allOthersCounted = uncountedOtherCards.length === 1 && (!currentRec || currentRec.counted || currentRec.isReturnedUrl);
 
     if (freshCard && allOthersCounted) {
       delete freshCard.dataset.gcProJustArrived;
@@ -785,7 +826,7 @@
     return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
   };
 
-  // ===== INJEÇÃO 1: CRONÔMETRO PEQUENO NO CARD LATERAL =====
+  // ===== INJEÇÃO 1: CRONÔMETRO PEQUENO NO CARD LATERAL (✓ NOVO | ↺ RETORNO MESMA URL) =====
   const updateCardTimerBadge = (card, rec) => {
     if (!card) return;
     if (getComputedStyle(card).position === 'static') card.style.position = 'relative';
@@ -796,7 +837,11 @@
       badge.style.cssText = 'position:absolute;top:2px;left:12px;font-size:10px;font-weight:700;line-height:1;pointer-events:none;z-index:5;font-family:Inter,system-ui,sans-serif;letter-spacing:0.3px;';
       card.appendChild(badge);
     }
-    if (rec.counted) {
+    if (rec.isReturnedUrl) {
+      badge.textContent = '↺';
+      badge.style.color = '#f59e0b';
+      badge.style.fontSize = '12px';
+    } else if (rec.counted) {
       badge.textContent = '✓';
       badge.style.color = '#16a34a';
       badge.style.fontSize = '11px';
@@ -1010,6 +1055,7 @@
       .dot.live { background: var(--success); box-shadow: 0 0 8px var(--success); }
       #live-timer { font-size: 12px; font-variant-numeric: tabular-nums; }
       #live-timer.done { color: var(--success); font-size: 15px; }
+      #live-timer.returned { color: #f59e0b; font-size: 15px; }
 
       /* QUADRADOS DO CONTADOR */
       .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; flex-shrink: 0; }
@@ -1071,6 +1117,9 @@
         width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
         background: rgba(34, 197, 94, .14); border: 1px solid var(--success);
         color: var(--success); font-size: 12px; font-weight: 800; flex-shrink: 0;
+      }
+      .check-badge.ret {
+        background: rgba(245, 158, 11, .16); border-color: #f59e0b; color: #f59e0b; font-size: 13px;
       }
 
       /* CRÉDITOS NO CANTO DO PAINEL */
@@ -1466,7 +1515,7 @@
 
         <div class="cfg-group">
           <span class="cfg-title">Cálculo de TMA / TME</span>
-          <span class="note">TMA usa duração total (≥70s) desde a entrada na fila. TME usa tempo ativo em foco.</span>
+          <span class="note">TMA usa duração total (≥70s) desde a entrada na fila. Retorno da mesma URL marca ↺ sem duplicar.</span>
           <button id="btn-reset-tma" class="btn sec sm" style="align-self:flex-start;">Zerar Histórico de TMA</button>
         </div>
       </div>
@@ -1872,14 +1921,17 @@
       .sort((a, b) => b[1].countedTs - a[1].countedTs)
       .map(([, v]) => {
         const durSec = Math.floor((v.durationMs || ((v.tmaSeconds || 0) * 1000)) / 1000);
-        const recTag = v.isRecurrence ? ' • ↻ Recorr.' : '';
+        const recTag = v.isReturnedUrl ? ' • Retorno (mesma URL)' : (v.isRecurrence ? ' • ↻ Recorr.' : '');
+        const badgeHtml = v.isReturnedUrl
+          ? '<span class="check-badge ret" title="Retornou com a mesma URL (não contabilizada novamente)">↺</span>'
+          : '<span class="check-badge" title="Contabilizada">✓</span>';
         return `
         <div class="item">
           <div style="min-width:0;">
             <strong title="${v.name}">${v.channel === 'voice' ? '📞' : '💬'} ${v.name}</strong>
             <small>${v.channel === 'voice' ? 'Voz' : 'Chat'} • ${v.countedAt}${v.tmaFinalized ? ' • TMA ' + fmtTime(durSec) : ' • Em andamento'}${recTag}</small>
           </div>
-          <span class="check-badge" title="Contabilizada">✓</span>
+          ${badgeHtml}
         </div>`;
       }).join('');
   };
@@ -1900,7 +1952,7 @@
     }
   };
 
-  // ===== MONITORAMENTO (1s): MOTOR V4 + RELÓGIO + TMA/TME + AUTO-ENTRAR =====
+  // ===== MONITORAMENTO (1s): MOTOR POR URL + RELÓGIO + TMA/TME + AUTO-ENTRAR =====
   const updateClock = () => {
     clockTimeEl.textContent = new Date().toLocaleTimeString('pt-BR', {
       hour: '2-digit', minute: '2-digit', second: '2-digit'
@@ -1938,6 +1990,7 @@
 
     const rosterList = document.querySelector('.acd-interactions-list .interactions');
     const rosterCards = rosterList ? Array.from(rosterList.children).filter(el => el.offsetParent !== null) : [];
+    const mountedKeys = new Set(rosterCards.map(c => c.dataset.gcProKey).filter(Boolean));
     const presentKeys = new Set();
 
     let activeInfo = null;
@@ -1945,7 +1998,7 @@
 
     for (const card of rosterCards) {
       const info = extractCardData(card);
-      const { key, rec } = resolveInteractionRecord(info, now);
+      const { key, rec } = resolveInteractionRecord(info, now, presentKeys, mountedKeys);
       presentKeys.add(key);
 
       rec.tmaFinalized = false;
@@ -1970,7 +2023,7 @@
           rec.countedAt = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
           rec.countedTs = now;
         }
-      } else if (rosterInitialized && !knownRosterKeys.has(key) && !rec.counted) {
+      } else if (rosterInitialized && !knownRosterKeys.has(key) && !rec.counted && !rec.isReturnedUrl) {
         card.dataset.gcProJustArrived = '1';
       }
 
@@ -1987,16 +2040,21 @@
     if (activeInfo && currentRec) {
       dot.classList.add('live');
       lbl.textContent = `${activeInfo.channel === 'voice' ? '📞' : '💬'} ${activeInfo.name}`;
-      if (currentRec.counted) {
+      if (currentRec.isReturnedUrl) {
+        tmr.textContent = '↺';
+        tmr.classList.remove('done');
+        tmr.classList.add('returned');
+      } else if (currentRec.counted) {
         tmr.textContent = '✓';
+        tmr.classList.remove('returned');
         tmr.classList.add('done');
       } else {
         tmr.textContent = fmtTime(currentRec.seconds);
-        tmr.classList.remove('done');
+        tmr.classList.remove('done', 'returned');
       }
     } else {
       dot.classList.remove('live');
-      tmr.classList.remove('done');
+      tmr.classList.remove('done', 'returned');
       lbl.textContent = 'Pausado / Sem conversa ativa';
       tmr.textContent = '00:00';
     }
