@@ -1,4 +1,7 @@
 (() => {
+  if (window.__gcProCleanup) {
+    try { window.__gcProCleanup(); } catch {}
+  }
   if (document.getElementById('gc-pro-dock-host')) {
     document.getElementById('gc-pro-dock-host').remove();
     if (window.__gcProInterval) clearInterval(window.__gcProInterval);
@@ -8,12 +11,24 @@
   // ===== CONFIGURAÇÕES E STORAGE (DATA LOCAL) =====
   const nowDate = new Date();
   const TODAY_STR = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, '0')}-${String(nowDate.getDate()).padStart(2, '0')}`;
-  const TODAY_KEY = 'gc_pro_interactions_v3_' + TODAY_STR;
+  const START_OF_DAY_ISO = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate(), 0, 0, 0, 0).toISOString();
+  const END_OF_DAY_ISO = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + 1, 0, 0, 0, 0).toISOString();
+  const ANALYTICS_INTERACTIONS_URL = `https://${location.hostname}/directory/#/analytics/agents/interactions/me?end=${encodeURIComponent(END_OF_DAY_ISO)}&mediaType=all&start=${encodeURIComponent(START_OF_DAY_ISO)}&tabId=1`;
+
+  const TODAY_KEY = 'gc_pro_interactions_v4_' + TODAY_STR;
   const ADJ_KEY = 'gc_pro_adjustments_v1_' + TODAY_STR;
   const CFG_KEY = 'gc_pro_config_v3';
   const METRICS_KEY = 'gc_pro_metrics_v3';
-  const THRESHOLD_SEC = 70; // 1m 10s
-  const RELOAD_GRACE_MS = 20 * 60 * 1000;
+
+  const THRESHOLD_SEC = 70; // 1m 10s (regra de corte: >= 70s)
+  const CHECKMARK_THRESHOLD_MS = THRESHOLD_SEC * 1000;
+  const TARGET_TMA_SECONDS = 15 * 60; // 15 min (900s) para indicador visual ▲ / ● / ▼
+  const CONVERSATION_TARGET = 45; // Meta diária padrão
+  const MISSING_GRACE_TICKS = 3; // 3s ausente no DOM antes de encerrar
+  const ACTIVITY_COOLDOWN_SEC = 4; // 4s sem clicar/digitar para começar a contar os 25s
+  const AUTO_IDLE_SEC = 25; // 25s de espera após a carência de 4s
+  const RELOAD_GRACE_MS = 20 * 60 * 1000; // 20 min de tolerância para reabrir sessão após F5
+  const GENERIC_NAMES = new Set(['', 'cliente', 'visitante', 'interacao', 'usuario', 'desconhecido', 'anonimo']);
   const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
   const DASH_PIP_URL = 'https://script.google.com/a/macros/grupobrisanet.com.br/s/AKfycbysdYRZyX0strR8XbMVoc2UEKB6mHGzD8iugx1-O8_NFRkZJeiiulLpIlv4gA1fANp2/exec';
 
@@ -77,7 +92,9 @@
     customArgb: { c1: '#ff0080', c2: '#7928ca', c3: '#00dfd8', alpha: 100, angle: 135 },
     showClock: true,
     intMinimized: false,
+    aiMinimized: false,
     autoEnter: false,
+    dailyTarget: CONVERSATION_TARGET,
     apiUrl: 'https://api.groq.com/openai/v1/chat/completions',
     apiKey: '',
     model: 'openai/gpt-oss-20b'
@@ -87,12 +104,141 @@
     config.customArgb = { c1: '#ff0080', c2: '#7928ca', c3: '#00dfd8', alpha: 100, angle: 135 };
   }
 
-  let interactions = JSON.parse(localStorage.getItem(TODAY_KEY) || '{}');
+  let interactions = JSON.parse(localStorage.getItem(TODAY_KEY) || localStorage.getItem('gc_pro_interactions_v3_' + TODAY_STR) || '{}');
   let adjustments = Object.assign({ chatOffset: 0, voiceOffset: 0 }, JSON.parse(localStorage.getItem(ADJ_KEY) || '{}'));
   let cachedMetrics = JSON.parse(localStorage.getItem(METRICS_KEY) || '{"updatedAt":null,"points":null,"items":[]}');
+  let analyticsSupport = { total: null, chat: 0, voice: 0, updatedAt: null, loading: false };
+  let cachedUserId = null;
   let menuOpen = false;
   let pipLoaded = false;
   let lastAutoClickTs = 0;
+
+  // ===== CONTROLE DE ATIVIDADE REAL DO USUÁRIO (SHADOW DOM + IFRAMES INTERNOS) =====
+  let lastUserActivityTs = Date.now();
+  let isAutoClicking = false;
+  let knownRosterKeys = new Set();
+  let rosterInitialized = false;
+  const boundTargets = new WeakSet();
+  const KEY_EVENTS = ['keydown', 'keyup', 'input', 'beforeinput'];
+  const ALL_DEEP_EVENTS = ['mousedown', 'keydown', 'keyup', 'input', 'beforeinput'];
+
+  const isUserMenuOpen = () => {
+    const menus = document.querySelectorAll('.menu-options, [data-testid="user-settings-presence-button"]');
+    for (const m of menus) {
+      if (m && m.offsetParent !== null) {
+        const rect = m.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) return true;
+      }
+    }
+    return false;
+  };
+
+  const isEventInOurDock = (e) => {
+    const dock = document.getElementById('gc-pro-dock-host');
+    if (!dock) return false;
+    if (typeof e.composedPath === 'function') {
+      return e.composedPath().includes(dock);
+    }
+    return e.target instanceof Node && dock.contains(e.target);
+  };
+
+  const isEventInside = (e, selector) => {
+    const el = document.querySelector(selector);
+    if (!el || el.classList.contains('hidden') || el.offsetParent === null) return false;
+    if (typeof e.composedPath === 'function') {
+      return e.composedPath().includes(el);
+    }
+    return e.target instanceof Node && el.contains(e.target);
+  };
+
+  const markUserActivity = (e) => {
+    if (isAutoClicking) return;
+    if (e && e.isTrusted === false) return;
+    if (e && isEventInOurDock(e)) return;
+    lastUserActivityTs = Date.now();
+  };
+
+  const onMainWindowActivity = (e) => {
+    if (isAutoClicking) return;
+    if (e && e.isTrusted === false) return;
+    if (isEventInOurDock(e)) return;
+
+    if (KEY_EVENTS.includes(e.type)) {
+      lastUserActivityTs = Date.now();
+      return;
+    }
+
+    const inConversation = isEventInside(e, '.selected-interaction-container');
+    const inRosterClick = e.type === 'mousedown' && isEventInside(e, '.acd-interactions-list .interactions');
+    if (!inConversation && !inRosterClick) return;
+    lastUserActivityTs = Date.now();
+  };
+
+  ALL_DEEP_EVENTS.forEach(evt => window.addEventListener(evt, onMainWindowActivity, { capture: true, passive: true }));
+
+  const bindDeepActivityListeners = () => {
+    const dock = document.getElementById('gc-pro-dock-host');
+    const visited = new Set();
+
+    const walkRoot = (root) => {
+      if (!root || visited.has(root)) return;
+      visited.add(root);
+
+      const elements = root.querySelectorAll ? root.querySelectorAll('*') : [];
+      for (const el of elements) {
+        if (el === dock) continue;
+
+        if (el.shadowRoot) {
+          if (!boundTargets.has(el.shadowRoot)) {
+            ALL_DEEP_EVENTS.forEach(evt => el.shadowRoot.addEventListener(evt, markUserActivity, { capture: true, passive: true }));
+            boundTargets.add(el.shadowRoot);
+          }
+          walkRoot(el.shadowRoot);
+        }
+
+        if (el.tagName === 'IFRAME') {
+          try {
+            const win = el.contentWindow;
+            const doc = el.contentDocument;
+            if (win && !boundTargets.has(win)) {
+              ALL_DEEP_EVENTS.forEach(evt => win.addEventListener(evt, markUserActivity, { capture: true, passive: true }));
+              boundTargets.add(win);
+            }
+            if (doc) walkRoot(doc);
+          } catch {}
+        }
+      }
+    };
+
+    walkRoot(document);
+  };
+
+  const isConversationAudioPlaying = () => {
+    const container = document.querySelector('.selected-interaction-container');
+    if (!container || container.classList.contains('hidden') || container.offsetParent === null) return false;
+
+    const checkRoot = (root) => {
+      if (!root) return false;
+      const media = root.querySelectorAll('audio, video');
+      for (const m of media) {
+        if (!m.paused && !m.ended && m.readyState >= 2) return true;
+      }
+      for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot && checkRoot(el.shadowRoot)) return true;
+        if (el.tagName === 'IFRAME') {
+          try { if (checkRoot(el.contentDocument)) return true; } catch {}
+        }
+      }
+      return false;
+    };
+
+    return checkRoot(container);
+  };
+
+  window.__gcProCleanup = () => {
+    ALL_DEEP_EVENTS.forEach(evt => window.removeEventListener(evt, onMainWindowActivity, { capture: true }));
+    if (window.__gcProInterval) clearInterval(window.__gcProInterval);
+  };
 
   const saveConfig = () => localStorage.setItem(CFG_KEY, JSON.stringify(config));
   const saveInteractions = () => localStorage.setItem(TODAY_KEY, JSON.stringify(interactions));
@@ -131,13 +277,22 @@
     };
   };
 
-  const hashStr = (str) => {
-    let h = 2166136261;
-    for (let i = 0; i < str.length; i++) {
-      h ^= str.charCodeAt(i);
-      h += (h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24);
-    }
-    return 'ATD-' + (h >>> 0).toString(36).toUpperCase().slice(0, 6);
+  const normalizeText = (str) => (str || '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/\s+/g, ' ').trim();
+
+  const extractPhoneDigits = (text) => {
+    const m = (text || '').match(/(?:\+?55\s?)?(?:\(?\d{2}\)?\s?)?(?:9\d{4}|\d{4})-?\d{4}/);
+    if (!m) return null;
+    const digits = m[0].replace(/\D/g, '');
+    return digits.length >= 8 ? digits : null;
+  };
+
+  const buildClientKey = (rawName, phoneDigits) => {
+    if (phoneDigits) return `tel:${phoneDigits}`;
+    const norm = normalizeText(rawName);
+    if (norm.length >= 3 && !GENERIC_NAMES.has(norm)) return `name:${norm}`;
+    return null;
   };
 
   const scrubPII = (text, keepPhone = false) => {
@@ -154,7 +309,7 @@
   };
 
   const fmtTime = (s) => {
-    const sec = Math.max(0, Math.round(s || 0));
+    const sec = Math.max(0, Math.floor(s || 0));
     const m = Math.floor(sec / 60);
     const r = sec % 60;
     return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
@@ -175,7 +330,14 @@
     return String(Math.round(val));
   };
 
-  // ===== API DE MÉTRICAS DO GENESYS =====
+  const getTmaIndicator = (avgTmaSec) => {
+    if (!avgTmaSec || avgTmaSec <= 0) return { symbol: '', color: 'var(--accent)', label: 'Sem dados' };
+    if (avgTmaSec < TARGET_TMA_SECONDS * 0.9) return { symbol: '▲', color: '#22c55e', label: 'Abaixo de 90% do limite (Ótimo)' };
+    if (avgTmaSec <= TARGET_TMA_SECONDS * 1.1) return { symbol: '●', color: '#eab308', label: 'Entre 90% e 110% do limite (Atenção)' };
+    return { symbol: '▼', color: '#f43f5e', label: 'Acima de 110% do limite (Alto)' };
+  };
+
+  // ===== API DE MÉTRICAS + APOIO ANALYTICS INTERACTIONS DO GENESYS =====
   const getGenesysToken = () => {
     for (const raw of [
       sessionStorage.getItem('gcui_auth'),
@@ -284,129 +446,254 @@
     }
   };
 
-  // ===== DETECÇÃO GENESYS À PROVA DE F5 =====
-  const findSelectedRosterCard = (rawName) => {
-    const list = document.querySelector('.acd-interactions-list .interactions');
-    if (!list) return null;
-    let card = list.querySelector('[aria-selected="true"], .selected, .active');
-    if (!card && rawName) {
-      card = Array.from(list.children).find(el => el.textContent && el.textContent.includes(rawName.slice(0, 12)));
+  // Apoio via Analytics Interactions (mesma fonte da página #/analytics/agents/interactions/me)
+  const renderAnalyticsSupport = () => {
+    const el = shadow.getElementById('analytics-support-lbl');
+    if (!el) return;
+    if (analyticsSupport.loading) {
+      el.innerHTML = 'Apoio Genesys: <strong>atualizando...</strong>';
+      return;
     }
-    return card || null;
+    if (analyticsSupport.total === null) {
+      el.innerHTML = 'Apoio Genesys (≥1m10s): <strong>--</strong>';
+      return;
+    }
+    el.innerHTML = `Apoio Genesys (≥1m10s): <strong>${analyticsSupport.total}</strong> <span style="opacity:.8;">(💬${analyticsSupport.chat} • 📞${analyticsSupport.voice})</span>`;
   };
 
-  const getRosterTextSnapshot = () => {
-    const list = document.querySelector('.acd-interactions-list .interactions');
-    return list ? list.textContent || '' : '';
+  const syncAnalyticsInteractionsAPI = async () => {
+    const token = getGenesysToken();
+    if (!token) return;
+
+    const hostApi = location.hostname.replace(/^apps?\./, 'api.');
+    const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+    analyticsSupport.loading = true;
+    renderAnalyticsSupport();
+
+    try {
+      if (!cachedUserId) {
+        const meRes = await fetch(`https://${hostApi}/api/v2/users/me`, { headers: { Authorization: 'Bearer ' + token } });
+        if (meRes.ok) {
+          const me = await meRes.json();
+          cachedUserId = me?.id || null;
+        }
+      }
+      if (!cachedUserId) {
+        analyticsSupport.loading = false;
+        renderAnalyticsSupport();
+        return;
+      }
+
+      const body = {
+        interval: `${START_OF_DAY_ISO}/${END_OF_DAY_ISO}`,
+        order: 'desc',
+        orderBy: 'conversationStart',
+        paging: { pageSize: 100, pageNumber: 1 },
+        segmentFilters: [{
+          type: 'and',
+          predicates: [{ type: 'dimension', dimension: 'userId', operator: 'matches', value: cachedUserId }]
+        }]
+      };
+
+      const res = await fetch(`https://${hostApi}/api/v2/analytics/conversations/details/query`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body)
+      });
+
+      if (!res.ok) {
+        analyticsSupport.loading = false;
+        renderAnalyticsSupport();
+        return;
+      }
+
+      const data = await res.json();
+      const convs = Array.isArray(data?.conversations) ? data.conversations : [];
+
+      let chatCount = 0;
+      let voiceCount = 0;
+
+      for (const conv of convs) {
+        const agentPart = (conv.participants || []).find(p => p.userId === cachedUserId);
+        if (!agentPart) continue;
+
+        let interactMs = 0;
+        let isVoice = false;
+
+        for (const sess of (agentPart.sessions || [])) {
+          if (sess.mediaType === 'voice') isVoice = true;
+          for (const seg of (sess.segments || [])) {
+            if (seg.segmentType === 'interact' || seg.segmentType === 'hold') {
+              const sTs = seg.segmentStart ? Date.parse(seg.segmentStart) : 0;
+              const eTs = seg.segmentEnd ? Date.parse(seg.segmentEnd) : Date.now();
+              if (sTs && eTs > sTs) interactMs += (eTs - sTs);
+            }
+          }
+        }
+
+        // Apenas apoio: filtra conversas com >= 1m 10s (70s) no Analytics do Genesys
+        if (interactMs >= CHECKMARK_THRESHOLD_MS) {
+          if (isVoice) voiceCount += 1;
+          else chatCount += 1;
+
+          // Enriquece registro local já existente (sem nunca forçar counted = true se não ficou 1m10s dentro da conversa)
+          const cid = (conv.conversationId || '').toLowerCase();
+          if (cid) {
+            const localRec = interactions[`id:${cid}`] || Object.values(interactions).find(r => (r.interactionId || r.convUuid) === cid);
+            if (localRec && !localRec.tmaFinalized && conv.conversationEnd) {
+              const cStart = conv.conversationStart ? Date.parse(conv.conversationStart) : localRec.creationTime;
+              const cEnd = Date.parse(conv.conversationEnd);
+              if (cStart && cEnd > cStart) {
+                localRec.durationMs = Math.max(localRec.durationMs || 0, cEnd - cStart);
+                localRec.tmaSeconds = Math.floor(localRec.durationMs / 1000);
+              }
+            }
+          }
+        }
+      }
+
+      analyticsSupport = {
+        total: chatCount + voiceCount,
+        chat: chatCount,
+        voice: voiceCount,
+        updatedAt: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+        loading: false
+      };
+      renderAnalyticsSupport();
+    } catch {
+      analyticsSupport.loading = false;
+      renderAnalyticsSupport();
+    }
   };
 
-  const extractConversationUuid = (card, container) => {
-    const fromUrl = (window.location.hash + ' ' + window.location.pathname).match(UUID_RE);
-    if (fromUrl) return fromUrl[0].toLowerCase();
+  // ===== MOTOR DE CONTAGEM V4 (DEDUPLICAÇÃO POR INTERACTION_ID + CLIENT_KEY + F5 PROOF) =====
+  const isCardSelected = (card) => {
+    if (!card) return false;
+    return (
+      card.classList.contains('is-selected') ||
+      card.getAttribute('aria-selected') === 'true' ||
+      card.classList.contains('selected') ||
+      card.classList.contains('active')
+    );
+  };
 
-    for (const el of [card, container].filter(Boolean)) {
-      for (const attr of Array.from(el.attributes || [])) {
+  const extractInteractionId = (card, isSelected) => {
+    if (card) {
+      for (const attr of Array.from(card.attributes || [])) {
         if (/conv|interaction|id/i.test(attr.name)) {
           const m = (attr.value || '').match(UUID_RE);
           if (m) return m[0].toLowerCase();
         }
       }
-      const nested = el.querySelector('[data-conversation-id], [data-interaction-id]');
+      const nested = card.querySelector('[data-conversation-id], [data-interaction-id]');
       if (nested) {
-        const val = nested.getAttribute('data-conversation-id') || nested.getAttribute('data-interaction-id') || '';
-        const m = val.match(UUID_RE);
+        const v = nested.getAttribute('data-conversation-id') || nested.getAttribute('data-interaction-id') || '';
+        const m = v.match(UUID_RE);
         if (m) return m[0].toLowerCase();
       }
+    }
+    if (isSelected) {
+      const fromUrl = (window.location.hash + ' ' + window.location.pathname).match(UUID_RE);
+      if (fromUrl) return fromUrl[0].toLowerCase();
     }
     return null;
   };
 
-  const normalizeClientSig = (rawName, channel) => {
-    const norm = (rawName || '').toLowerCase().replace(/\s+/g, ' ').trim();
-    return norm ? hashStr(`${channel}::${norm}`) : null;
-  };
-
-  const detectActiveInteraction = () => {
-    const container = document.querySelector('.selected-interaction-container');
-    if (!container || container.classList.contains('hidden') || container.offsetParent === null) {
-      return null;
-    }
-    const nameEl = container.querySelector('#interaction-header-participant-name');
-    const rawName = nameEl ? nameEl.textContent.trim() : '';
-    const cleanName = scrubPII(rawName) || 'Interação';
-
-    const iconWrap = container.querySelector('.interaction-type-icon-v2');
-    const guxIcon = iconWrap ? iconWrap.querySelector('gux-icon') : null;
-    const iconName = (guxIcon ? guxIcon.getAttribute('icon-name') : '') || '';
-    const iconClass = iconWrap ? iconWrap.className : '';
-    const isVoice = /phone|call|voice|audio/i.test(iconName + ' ' + iconClass);
+  const extractCardData = (card) => {
+    const isSelected = isCardSelected(card);
+    const isVoice = !!card.querySelector('.roster-card-call, .acd-interaction-card-v2-voice') || /call|voice/i.test(card.className || '');
     const channel = isVoice ? 'voice' : 'chat';
 
-    const card = findSelectedRosterCard(rawName);
-    const convUuid = extractConversationUuid(card, container);
-    const clientSig = normalizeClientSig(rawName, channel);
+    let rawName = '';
+    if (isSelected) {
+      const hdr = document.querySelector('.selected-interaction-container #interaction-header-participant-name');
+      if (hdr) rawName = hdr.textContent.trim();
+    }
+    if (!rawName) {
+      const el = card.querySelector('.header-text, .participant-name, .remote-name, .int-details [title]');
+      rawName = el ? (el.getAttribute('title') || el.textContent || '').trim() : '';
+    }
+    if (!rawName) {
+      const details = card.querySelector('.int-details');
+      rawName = (details ? details.textContent : card.textContent || '').replace(/✓|\b\d{2}:\d{2}\b/g, '').trim().split('\n')[0].trim().slice(0, 40);
+    }
 
-    if (!convUuid && !rawName) return null;
+    const phoneDigits = extractPhoneDigits(rawName) || extractPhoneDigits(card.textContent);
+    const interactionId = extractInteractionId(card, isSelected);
+    const clientKey = buildClientKey(rawName, phoneDigits);
+    const name = scrubPII(rawName) || 'Interação';
 
-    return { convUuid, clientSig, name: cleanName, rawName, card, channel };
+    return { card, isSelected, channel, rawName, name, phoneDigits, interactionId, clientKey };
   };
 
-  const resolveInteractionRecord = (active) => {
-    const now = Date.now();
+  const hasPreviousCompletedForClient = (clientKey, excludeKey) => {
+    if (!clientKey) return false;
+    return Object.entries(interactions).some(([k, r]) => {
+      if (k === excludeKey) return false;
+      const durMs = r.durationMs || ((r.tmaSeconds || 0) * 1000);
+      return r.clientKey === clientKey && r.tmaFinalized && durMs >= CHECKMARK_THRESHOLD_MS;
+    });
+  };
 
-    if (active.convUuid) {
-      const exactKey = hashStr('uuid::' + active.convUuid);
+  const resolveInteractionRecord = (info, now) => {
+    if (info.card && info.card.dataset.gcProKey && interactions[info.card.dataset.gcProKey]) {
+      const k = info.card.dataset.gcProKey;
+      const rec = interactions[k];
+      if (info.interactionId && !rec.interactionId) rec.interactionId = info.interactionId;
+      if (!rec.creationTime) rec.creationTime = now - ((rec.tmaSeconds || 0) * 1000);
+      return { key: k, rec };
+    }
+
+    if (info.interactionId) {
+      const exactKey = `id:${info.interactionId}`;
       if (interactions[exactKey]) {
         const rec = interactions[exactKey];
-        rec.tmaFinalized = false;
-        rec.missingTicks = 0;
+        if (!rec.creationTime) rec.creationTime = now - ((rec.tmaSeconds || 0) * 1000);
+        if (info.card) info.card.dataset.gcProKey = exactKey;
         return { key: exactKey, rec };
       }
-      const byUuid = Object.entries(interactions).find(([, r]) => r.convUuid && r.convUuid === active.convUuid);
-      if (byUuid) {
-        byUuid[1].tmaFinalized = false;
-        byUuid[1].missingTicks = 0;
-        return { key: byUuid[0], rec: byUuid[1] };
+      const byId = Object.entries(interactions).find(([, r]) => (r.interactionId || r.convUuid) === info.interactionId);
+      if (byId) {
+        if (!byId[1].creationTime) byId[1].creationTime = now - ((byId[1].tmaSeconds || 0) * 1000);
+        if (info.card) info.card.dataset.gcProKey = byId[0];
+        return { key: byId[0], rec: byId[1] };
       }
     }
 
-    if (active.clientSig) {
-      const normRaw = (active.rawName || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    if (info.clientKey) {
       const candidates = Object.entries(interactions)
         .filter(([, r]) => {
-          const sameClient =
-            (r.clientSig && r.clientSig === active.clientSig) ||
-            (r.channel === active.channel && r.rawName && r.rawName.toLowerCase().replace(/\s+/g, ' ').trim() === normRaw) ||
-            (r.channel === active.channel && r.name && r.name === active.name);
-
-          if (!sameClient) return false;
-          if (active.convUuid && r.convUuid && active.convUuid !== r.convUuid) return false;
-
-          const lastSeen = r.lastSeenTs || r.countedTs || 0;
-          return !r.tmaFinalized || (now - lastSeen <= RELOAD_GRACE_MS);
+          if (r.channel !== info.channel || r.clientKey !== info.clientKey) return false;
+          if (info.interactionId && r.interactionId && info.interactionId !== r.interactionId) return false;
+          return !r.tmaFinalized || (now - (r.lastSeenTs || 0) <= RELOAD_GRACE_MS);
         })
-        .sort((a, b) => (b[1].lastSeenTs || b[1].countedTs || 0) - (a[1].lastSeenTs || a[1].countedTs || 0));
+        .sort((a, b) => (b[1].lastSeenTs || 0) - (a[1].lastSeenTs || 0));
 
       if (candidates.length) {
         const [foundKey, foundRec] = candidates[0];
-        if (active.convUuid && !foundRec.convUuid) foundRec.convUuid = active.convUuid;
-        if (!foundRec.clientSig) foundRec.clientSig = active.clientSig;
-        foundRec.tmaFinalized = false;
-        foundRec.missingTicks = 0;
+        if (info.interactionId && !foundRec.interactionId) foundRec.interactionId = info.interactionId;
+        if (!foundRec.creationTime) foundRec.creationTime = now - ((foundRec.tmaSeconds || 0) * 1000);
+        if (info.card) info.card.dataset.gcProKey = foundKey;
         return { key: foundKey, rec: foundRec };
       }
     }
 
-    const newKey = active.convUuid
-      ? hashStr('uuid::' + active.convUuid)
-      : hashStr(`${active.channel}::${active.rawName || active.name}::${now}`);
+    const newKey = info.interactionId
+      ? `id:${info.interactionId}`
+      : `tmp:${info.channel}:${info.clientKey || 'anon'}:${now}`;
+
+    const isRecurrence = hasPreviousCompletedForClient(info.clientKey, newKey);
 
     interactions[newKey] = {
-      name: active.name,
-      rawName: active.rawName,
-      channel: active.channel,
-      convUuid: active.convUuid || null,
-      clientSig: active.clientSig || null,
+      interactionId: info.interactionId || null,
+      clientKey: info.clientKey || null,
+      phoneNumber: info.phoneDigits || 'N/A',
+      name: info.name,
+      rawName: info.rawName,
+      channel: info.channel,
+      creationTime: now,
+      durationMs: 0,
+      activeDurationMs: 0,
       seconds: 0,
       counted: false,
       countedAt: null,
@@ -414,51 +701,88 @@
       lastSeenTs: now,
       tmaSeconds: 0,
       tmaFinalized: false,
-      missingTicks: 0
+      tmaLogged: false,
+      missingTicks: 0,
+      isRecurrence
     };
+    if (info.card) info.card.dataset.gcProKey = newKey;
     return { key: newKey, rec: interactions[newKey] };
   };
 
-  // ===== AUTO-ENTRAR EM CONVERSAS NÃO CONTADAS =====
+  // ===== AUTO-ENTRAR INTELIGENTE (TRAVA DE MENU + 4s CARÊNCIA + 25s ESPERA + EXCEÇÃO RECÉM-CAÍDA) =====
   const isRosterCardAlreadyCounted = (card) => {
     const badge = card.querySelector('.gc-pro-card-timer');
     if (badge && badge.textContent.trim() === '✓') return true;
-
-    const cardUuid = extractConversationUuid(card, null);
-    if (cardUuid) {
-      const rec = Object.values(interactions).find(r => r.convUuid === cardUuid);
-      if (rec && rec.counted) return true;
-    }
-
-    const txt = (card.textContent || '').toLowerCase().replace(/\s+/g, ' ');
-    return Object.values(interactions).some((r) => {
-      if (!r.counted) return false;
-      const hint = (r.rawName || r.name || '').toLowerCase().replace(/\s+/g, ' ').trim();
-      return hint.length >= 4 && txt.includes(hint.slice(0, 14));
-    });
+    if (card.dataset.gcProKey && interactions[card.dataset.gcProKey]?.counted) return true;
+    return false;
   };
 
-  const tryAutoEnterUncounted = (currentRec) => {
-    if (!config.autoEnter) return;
-    if (currentRec && !currentRec.counted) return;
+  const clickRosterCard = (card) => {
+    if (isUserMenuOpen()) return;
+    const btn = card.querySelector('button.acd-interaction-card-v2-container')
+      || card.querySelector('.interaction-group-header')
+      || card;
+
+    isAutoClicking = true;
+    btn.click();
+    setTimeout(() => { isAutoClicking = false; }, 400);
+  };
+
+  const tryAutoEnterUncounted = (activeInfo, currentRec, rosterCards) => {
+    if (!config.autoEnter) return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
+    if (!rosterCards || !rosterCards.length) return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
+
+    if (isUserMenuOpen()) {
+      return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: true };
+    }
+
+    if (isConversationAudioPlaying()) {
+      lastUserActivityTs = Date.now();
+      return { waitingSec: AUTO_IDLE_SEC, audioBusy: true, activeGuard: false, menuOpen: false };
+    }
+
+    const uncountedOtherCards = rosterCards.filter((card) => {
+      if (isCardSelected(card)) return false;
+      return !isRosterCardAlreadyCounted(card);
+    });
+
+    if (!uncountedOtherCards.length) return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
+
+    if (currentRec && !currentRec.counted) {
+      return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
+    }
 
     const now = Date.now();
-    if (now - lastAutoClickTs < 2500) return;
+    if (now - lastAutoClickTs < 2500) return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
 
-    const list = document.querySelector('.acd-interactions-list .interactions');
-    if (!list) return;
+    const elapsedSec = Math.floor((now - lastUserActivityTs) / 1000);
 
-    const cards = Array.from(list.children).filter(el => el.offsetParent !== null);
-    for (const card of cards) {
-      const isSelected = card.getAttribute('aria-selected') === 'true' || card.classList.contains('selected') || card.classList.contains('active');
-      if (isSelected) continue;
-      if (!isRosterCardAlreadyCounted(card)) {
-        const clickable = card.querySelector('a, button, [role="button"], [tabindex]') || card;
-        clickable.click();
-        lastAutoClickTs = now;
-        break;
+    if (activeInfo && elapsedSec < ACTIVITY_COOLDOWN_SEC) {
+      return { waitingSec: 0, audioBusy: false, activeGuard: true, menuOpen: false };
+    }
+
+    const freshCard = uncountedOtherCards.find(c => c.dataset.gcProJustArrived === '1');
+    const allOthersCounted = uncountedOtherCards.length === 1 && (!currentRec || currentRec.counted);
+
+    if (freshCard && allOthersCounted) {
+      delete freshCard.dataset.gcProJustArrived;
+      clickRosterCard(freshCard);
+      lastAutoClickTs = now;
+      return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
+    }
+
+    if (activeInfo) {
+      const idleSec = elapsedSec - ACTIVITY_COOLDOWN_SEC;
+      if (idleSec < AUTO_IDLE_SEC) {
+        return { waitingSec: AUTO_IDLE_SEC - idleSec, audioBusy: false, activeGuard: false, menuOpen: false };
       }
     }
+
+    const targetCard = freshCard || uncountedOtherCards[0];
+    delete targetCard.dataset.gcProJustArrived;
+    clickRosterCard(targetCard);
+    lastAutoClickTs = now;
+    return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
   };
 
   // ===== INJEÇÃO 1: CRONÔMETRO PEQUENO NO CARD LATERAL =====
@@ -477,7 +801,7 @@
       badge.style.color = '#16a34a';
       badge.style.fontSize = '11px';
     } else {
-      badge.textContent = fmtTime(rec.seconds);
+      badge.textContent = fmtTime(Math.floor((rec.activeDurationMs || (rec.seconds * 1000)) / 1000));
       badge.style.color = '#475569';
       badge.style.fontSize = '10px';
     }
@@ -615,7 +939,7 @@
 
       /* PAINÉIS ARRASTÁVEIS E REDIMENSIONÁVEIS */
       .panel {
-        position: fixed; width: 350px; height: 460px; min-width: 240px; min-height: 220px;
+        position: fixed; width: 356px; height: 530px; min-width: 240px; min-height: 220px;
         max-width: 92vw; max-height: 90vh; pointer-events: auto;
         background: var(--bg); color: var(--text); border: 1px solid var(--border);
         border-radius: 14px; box-shadow: 0 16px 40px rgba(0,0,0,.5);
@@ -629,9 +953,9 @@
       #panel-pip { width: 460px; height: 420px; }
       #panel-met { width: 390px; height: 500px; }
 
-      /* MODO MINIMIZADO DO PAINEL DE INTERAÇÕES */
+      /* MODO MINIMIZADO: INTERAÇÕES */
       #panel-int.minimized {
-        width: 228px !important; height: auto !important;
+        width: 236px !important; height: auto !important;
         min-width: 0 !important; min-height: 0 !important; resize: none !important;
       }
       #panel-int.minimized .int-full { display: none !important; }
@@ -642,8 +966,21 @@
         padding: 8px 6px; display: flex; flex-direction: column; align-items: center; gap: 3px;
       }
       .mini-box.primary { border-color: var(--accent); }
-      .mini-val { font-size: 18px; font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; line-height: 1; }
+      .mini-val { font-size: 17px; font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; line-height: 1; display: flex; align-items: center; gap: 4px; }
       .mini-lbl { font-size: 9.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
+
+      /* MODO MINIMIZADO: ADA IA (GRAVAÇÃO COMPACTA) */
+      #panel-ai.minimized {
+        width: 264px !important; height: auto !important;
+        min-width: 0 !important; min-height: 0 !important; resize: none !important;
+      }
+      #panel-ai.minimized .ai-full { display: none !important; }
+      .ai-mini { display: none; align-items: center; justify-content: space-between; gap: 8px; }
+      #panel-ai.minimized .ai-mini { display: flex; }
+      .ai-mini-timer {
+        font-size: 12px; font-weight: 800; color: var(--text); font-variant-numeric: tabular-nums;
+        display: flex; align-items: center; gap: 5px; white-space: nowrap;
+      }
 
       .p-head {
         display: flex; justify-content: space-between; align-items: center; flex-shrink: 0;
@@ -660,7 +997,7 @@
       .p-close:hover, .p-icon-btn:hover { background: rgba(0,0,0,.6); }
       .p-body {
         padding: 12px 14px; flex: 1; min-height: 0; overflow-y: auto;
-        display: flex; flex-direction: column; gap: 10px;
+        display: flex; flex-direction: column; gap: 8px;
       }
 
       /* CRONÔMETRO NO TOPO */
@@ -675,25 +1012,53 @@
       #live-timer.done { color: var(--success); font-size: 15px; }
 
       /* QUADRADOS DO CONTADOR */
-      .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; flex-shrink: 0; }
+      .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; flex-shrink: 0; }
       .stat-sq {
-        aspect-ratio: 1 / 1; border-radius: 12px; background: var(--surface);
+        border-radius: 11px; background: var(--surface); padding: 10px 6px;
         border: 1px solid var(--border); display: flex; flex-direction: column;
-        align-items: center; justify-content: center; gap: 4px;
+        align-items: center; justify-content: center; gap: 3px;
       }
       .stat-sq.primary { border-color: var(--accent); }
-      .stat-sq .num { font-size: 24px; font-weight: 800; line-height: 1; color: var(--text); }
+      .stat-sq .num { font-size: 22px; font-weight: 800; line-height: 1; color: var(--text); }
       .stat-sq.primary .num { color: var(--accent); }
-      .stat-sq .lbl { font-size: 10px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+      .stat-sq .lbl { font-size: 9.5px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
 
-      /* CAIXA DO TMA */
+      /* APOIO ANALYTICS GENESYS */
+      .support-bar {
+        background: var(--surface); border: 1px dashed var(--border); border-radius: 9px;
+        padding: 6px 10px; display: flex; justify-content: space-between; align-items: center;
+        gap: 6px; font-size: 10.5px; color: var(--muted); flex-shrink: 0;
+      }
+      .support-bar strong { color: var(--text); }
+      .support-btns { display: flex; gap: 4px; flex-shrink: 0; }
+      .mini-ico {
+        background: var(--bg); color: var(--text); border: 1px solid var(--border);
+        border-radius: 6px; width: 22px; height: 22px; font-size: 11px;
+        cursor: pointer; display: grid; place-items: center;
+      }
+      .mini-ico:hover { border-color: var(--accent); color: var(--accent); }
+
+      /* META DIÁRIA */
+      .goal-box {
+        background: var(--surface); border: 1px solid var(--border); border-radius: 9px;
+        padding: 7px 10px; display: flex; flex-direction: column; gap: 5px; flex-shrink: 0;
+      }
+      .goal-top { display: flex; justify-content: space-between; align-items: center; font-size: 10.5px; color: var(--muted); }
+      .goal-top strong { color: var(--text); }
+      .goal-bar { width: 100%; height: 6px; border-radius: 99px; background: var(--bg); overflow: hidden; }
+      .goal-fill { height: 100%; border-radius: 99px; width: 0%; transition: width .35s ease; }
+
+      /* CAIXA DO TMA + TME */
       .tma-box {
         background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
         padding: 8px 12px; display: flex; justify-content: space-between; align-items: center;
-        flex-shrink: 0;
+        flex-shrink: 0; gap: 8px;
       }
       .tma-lbl { font-size: 11px; font-weight: 700; color: var(--text); text-transform: uppercase; letter-spacing: .4px; }
-      .tma-num { font-size: 17px; font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; }
+      .tma-right { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+      .tma-num { font-size: 17px; font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 5px; }
+      .tma-ind { font-size: 12px; line-height: 1; }
+      .tme-sub { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
       .list { display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 56px; overflow-y: auto; }
       .item {
@@ -707,6 +1072,14 @@
         background: rgba(34, 197, 94, .14); border: 1px solid var(--success);
         color: var(--success); font-size: 12px; font-weight: 800; flex-shrink: 0;
       }
+
+      /* CRÉDITOS NO CANTO DO PAINEL */
+      .panel-credits {
+        display: flex; justify-content: flex-end; gap: 10px;
+        font-size: 9.5px; color: var(--muted); opacity: 0.78;
+        padding-top: 2px; letter-spacing: .2px; flex-shrink: 0;
+      }
+      .panel-credits strong { color: var(--text); font-weight: 600; }
 
       /* MÉTRICAS */
       .met-summary-bar {
@@ -883,12 +1256,31 @@
           </div>
         </div>
 
-        <div class="tma-box int-full" title="(Fala/Interação + Espera/Hold + Tabulação pós-atendimento) ÷ Total de atendimentos finalizados">
-          <div>
-            <span class="tma-lbl">TMA Calculado</span>
-            <small id="tma-sub" class="note" style="display:block;font-size:10px;">0 atendimentos finalizados</small>
+        <div class="support-bar int-full" title="Apoio oficial do Analytics do Genesys (duração ≥ 1m10s hoje). O contador principal continua contando apenas onde você ficou 1m10s dentro da conversa.">
+          <span id="analytics-support-lbl">Apoio Genesys (≥1m10s): <strong>--</strong></span>
+          <div class="support-btns">
+            <button id="btn-analytics-sync" class="mini-ico" title="Atualizar apoio do Genesys">↻</button>
+            <button id="btn-analytics-open" class="mini-ico" title="Abrir página Analytics de Interações de hoje">↗</button>
           </div>
-          <strong id="tma-val" class="tma-num">00:00</strong>
+        </div>
+
+        <div class="goal-box int-full">
+          <div class="goal-top">
+            <span id="goal-label">Meta: <strong>0/45</strong> (0%)</span>
+            <span id="rec-label">Recorrências: <strong>0</strong></span>
+          </div>
+          <div class="goal-bar"><div id="goal-fill" class="goal-fill anim-grad"></div></div>
+        </div>
+
+        <div id="tma-box-el" class="tma-box int-full" title="TMA = Soma da duração total das conversas >= 70s ÷ Qtd. conversas completas">
+          <div>
+            <span class="tma-lbl">TMA Geral</span>
+            <small id="tma-sub" class="note" style="display:block;font-size:10px;">0 completas (≥70s)</small>
+          </div>
+          <div class="tma-right">
+            <strong id="tma-val" class="tma-num">00:00</strong>
+            <span id="tme-val" class="tme-sub">TME ativo: 00:00</span>
+          </div>
         </div>
 
         <div id="int-list" class="list int-full"></div>
@@ -897,15 +1289,20 @@
           <div class="row">
             <button id="btn-open-pip" class="btn anim-grad sm">Dash PIP</button>
             <button class="btn sec sm" data-toggle="panel-met">Métricas</button>
-            <button id="btn-auto-enter" class="btn sec sm" title="Entrar automaticamente nas conversas ainda não contadas">🤖 Auto: OFF</button>
+            <button id="btn-auto-enter" class="btn sec sm" title="Carência de 4s após clicar/digitar + 25s de espera (pausa se o menu de status estiver aberto)">🤖 Auto: OFF</button>
           </div>
           <button id="btn-clear-int" class="btn sec sm">Zerar Dia</button>
+        </div>
+
+        <div class="panel-credits int-full">
+          <span>Dev: <strong>Daniel</strong></span>
+          <span>Part: <strong>kingoffjoss</strong></span>
         </div>
       </div>
     </div>
 
     <!-- MINI TELA FLUTUANTE: DASH PIP -->
-    <div id="panel-pip" class="panel" style="bottom: 88px; right: 386px;">
+    <div id="panel-pip" class="panel" style="bottom: 88px; right: 392px;">
       <div class="p-head anim-grad" data-drag="panel-pip">
         <span class="p-title">Dash PIP • Verificação de Meta</span>
         <div class="p-head-actions">
@@ -918,7 +1315,7 @@
     </div>
 
     <!-- PAINEL: MÉTRICAS -->
-    <div id="panel-met" class="panel" style="bottom: 88px; right: 386px;">
+    <div id="panel-met" class="panel" style="bottom: 88px; right: 392px;">
       <div class="p-head anim-grad" data-drag="panel-met">
         <span class="p-title">Métricas</span>
         <div class="p-head-actions">
@@ -935,14 +1332,23 @@
       </div>
     </div>
 
-    <!-- PAINEL: ADA IA -->
-    <div id="panel-ai" class="panel" style="bottom: 88px; right: 386px;">
+    <!-- PAINEL: ADA IA (COM MODO MINIMIZADO) -->
+    <div id="panel-ai" class="panel" style="bottom: 88px; right: 392px;">
       <div class="p-head anim-grad" data-drag="panel-ai">
         <span class="p-title">✨ ADA IA • Resumo</span>
-        <button class="p-close" data-toggle="panel-ai">✕</button>
+        <div class="p-head-actions">
+          <button id="btn-ai-min" class="p-icon-btn" title="Minimizar / Expandir">—</button>
+          <button class="p-close" data-toggle="panel-ai">✕</button>
+        </div>
       </div>
       <div class="p-body">
-        <details>
+        <div class="ai-mini">
+          <button id="btn-rec-call-mini" class="btn anim-grad sm" style="flex:1;">📞 Gravar</button>
+          <span id="ai-mini-timer" class="ai-mini-timer">00:00</span>
+          <button id="btn-copy-ai-mini" class="btn sec sm" title="Copiar último resumo">📋</button>
+        </div>
+
+        <details class="ai-full">
           <summary>⚙ Configurar API (Groq / OpenAI)</summary>
           <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:6px;">
             <input id="ai-url" placeholder="Endpoint URL" />
@@ -951,20 +1357,20 @@
           </div>
         </details>
 
-        <div class="row">
+        <div class="row ai-full">
           <button id="btn-rec-call" class="btn anim-grad" style="flex:1;">📞 Gravar Ligação</button>
           <button id="btn-clear-txt" class="btn sec">Limpar</button>
         </div>
 
-        <div id="rec-status" class="rec-status">
+        <div id="rec-status" class="rec-status ai-full">
           <span>🎙 Entrada: Atendente • 🔊 Saída: Cliente</span>
           <strong id="rec-timer">00:00</strong>
         </div>
 
-        <textarea id="ai-input" rows="5" placeholder="A transcrição da ligação aparecerá aqui (ou digite/cole anotações rápidas para a ADA IA gerar o resumo)."></textarea>
-        <button id="btn-summarize" class="btn anim-grad">Gerar Resumo</button>
-        <div id="ai-output" class="summary-out">O resumo pronto para tabulação aparecerá aqui.</div>
-        <button id="btn-copy-ai" class="btn sec">Copiar Resumo</button>
+        <textarea id="ai-input" class="ai-full" rows="5" placeholder="A transcrição da ligação aparecerá aqui (ou digite/cole anotações rápidas para a ADA IA gerar o resumo)."></textarea>
+        <button id="btn-summarize" class="btn anim-grad ai-full">Gerar Resumo</button>
+        <div id="ai-output" class="summary-out ai-full">O resumo pronto para tabulação aparecerá aqui.</div>
+        <button id="btn-copy-ai" class="btn sec ai-full">Copiar Resumo</button>
       </div>
     </div>
 
@@ -977,7 +1383,6 @@
       <div class="p-body">
         <div id="theme-list" style="display:flex;flex-direction:column;gap:8px;"></div>
 
-        <!-- ARGB CUSTOM -->
         <div id="argb-box" class="argb-box">
           <div class="row" style="justify-content:space-between;">
             <div>
@@ -1030,15 +1435,23 @@
             </div>
           </div>
           <div class="row" style="justify-content: space-between;">
-            <span id="cfg-msg" class="note">O Total soma Chat + Voz.</span>
+            <span id="cfg-msg" class="note">Não distorce o TMA/TME.</span>
             <button id="btn-cfg-apply" class="btn anim-grad sm">Aplicar</button>
+          </div>
+        </div>
+
+        <div class="cfg-group">
+          <span class="cfg-title">Meta Diária</span>
+          <div class="row" style="justify-content: space-between;">
+            <input id="cfg-target-num" type="number" min="1" value="45" style="width:90px;" />
+            <button id="btn-cfg-target" class="btn sec sm">Salvar Meta</button>
           </div>
         </div>
 
         <div class="cfg-group">
           <span class="cfg-title">Automação de Conversas</span>
           <div class="row" style="justify-content: space-between;">
-            <span class="note">Entrar só nas não contadas</span>
+            <span class="note">4s carência + 25s inativo (pausa em menus)</span>
             <button id="btn-cfg-auto" class="btn sec sm">Desativado</button>
           </div>
         </div>
@@ -1052,8 +1465,8 @@
         </div>
 
         <div class="cfg-group">
-          <span class="cfg-title">Cálculo de TMA</span>
-          <span class="note">Fórmula: (Interação + Espera + Tabulação) ÷ Atendimentos encerrados e tabulados.</span>
+          <span class="cfg-title">Cálculo de TMA / TME</span>
+          <span class="note">TMA usa duração total (≥70s) desde a entrada na fila. TME usa tempo ativo em foco.</span>
           <button id="btn-reset-tma" class="btn sec sm" style="align-self:flex-start;">Zerar Histórico de TMA</button>
         </div>
       </div>
@@ -1121,14 +1534,24 @@
     fabStack.classList.toggle('open', menuOpen);
   });
 
-  // ===== MINIMIZAR PAINEL DE INTERAÇÕES =====
+  // ===== BOTÕES DE APOIO ANALYTICS =====
+  shadow.getElementById('btn-analytics-sync').onclick = () => syncAnalyticsInteractionsAPI();
+  shadow.getElementById('btn-analytics-open').onclick = () => window.open(ANALYTICS_INTERACTIONS_URL, '_blank', 'noopener,noreferrer');
+
+  // ===== MINIMIZAR PAINÉIS (INTERAÇÕES E ADA IA) =====
   const panelInt = shadow.getElementById('panel-int');
   const btnIntMin = shadow.getElementById('btn-int-min');
+  const panelAi = shadow.getElementById('panel-ai');
+  const btnAiMin = shadow.getElementById('btn-ai-min');
 
   const applyMinimizedState = () => {
     panelInt.classList.toggle('minimized', !!config.intMinimized);
     btnIntMin.textContent = config.intMinimized ? '▢' : '—';
     btnIntMin.title = config.intMinimized ? 'Expandir painel' : 'Minimizar (apenas Interações e TMA)';
+
+    panelAi.classList.toggle('minimized', !!config.aiMinimized);
+    btnAiMin.textContent = config.aiMinimized ? '▢' : '—';
+    btnAiMin.title = config.aiMinimized ? 'Expandir ADA IA' : 'Minimizar gravação';
   };
 
   btnIntMin.onclick = () => {
@@ -1137,13 +1560,31 @@
     applyMinimizedState();
   };
 
-  // ===== AUTO-ENTRAR (TOGGLE) =====
+  btnAiMin.onclick = () => {
+    config.aiMinimized = !config.aiMinimized;
+    saveConfig();
+    applyMinimizedState();
+  };
+
+  // ===== AUTO-ENTRAR (TOGGLE + STATUS) =====
   const btnAutoEnter = shadow.getElementById('btn-auto-enter');
   const btnCfgAuto = shadow.getElementById('btn-cfg-auto');
 
-  const syncAutoEnterUI = () => {
+  const syncAutoEnterUI = (waitingSec = 0, audioBusy = false, activeGuard = false, menuBusy = false) => {
     const on = !!config.autoEnter;
-    btnAutoEnter.textContent = on ? '🤖 Auto: ON' : '🤖 Auto: OFF';
+    if (!on) {
+      btnAutoEnter.textContent = '🤖 Auto: OFF';
+    } else if (menuBusy) {
+      btnAutoEnter.textContent = '🤖 Auto (menu)';
+    } else if (audioBusy) {
+      btnAutoEnter.textContent = '🤖 Auto (🔊)';
+    } else if (activeGuard) {
+      btnAutoEnter.textContent = '🤖 Auto (ativo)';
+    } else if (waitingSec > 0) {
+      btnAutoEnter.textContent = `🤖 Auto (${waitingSec}s)`;
+    } else {
+      btnAutoEnter.textContent = '🤖 Auto: ON';
+    }
     btnAutoEnter.classList.toggle('on', on);
     btnCfgAuto.textContent = on ? 'Ativado' : 'Desativado';
     btnCfgAuto.classList.toggle('on', on);
@@ -1151,8 +1592,9 @@
 
   const toggleAutoEnter = () => {
     config.autoEnter = !config.autoEnter;
+    lastUserActivityTs = Date.now();
     saveConfig();
-    syncAutoEnterUI();
+    syncAutoEnterUI(0, false, false, false);
   };
 
   btnAutoEnter.onclick = toggleAutoEnter;
@@ -1186,9 +1628,10 @@
     const auto = getAutoCounts();
     shadow.getElementById('cfg-chat-num').value = Math.max(0, auto.chat + (adjustments.chatOffset || 0));
     shadow.getElementById('cfg-voice-num').value = Math.max(0, auto.voice + (adjustments.voiceOffset || 0));
+    shadow.getElementById('cfg-target-num').value = config.dailyTarget || CONVERSATION_TARGET;
     shadow.getElementById('btn-toggle-clock').textContent = config.showClock ? 'Ocultar' : 'Mostrar';
     clockEl.classList.toggle('hidden', !config.showClock);
-    syncAutoEnterUI();
+    syncAutoEnterUI(0, false, false, false);
   };
 
   shadow.getElementById('btn-cfg-apply').onclick = () => {
@@ -1201,7 +1644,16 @@
     renderInteractions();
     const msg = shadow.getElementById('cfg-msg');
     msg.textContent = 'Números atualizados ✓';
-    setTimeout(() => { msg.textContent = 'O Total soma Chat + Voz.'; }, 2000);
+    setTimeout(() => { msg.textContent = 'Não distorce o TMA/TME.'; }, 2000);
+  };
+
+  shadow.getElementById('btn-cfg-target').onclick = () => {
+    config.dailyTarget = Math.max(1, parseInt(shadow.getElementById('cfg-target-num').value, 10) || CONVERSATION_TARGET);
+    saveConfig();
+    renderInteractions();
+    const btn = shadow.getElementById('btn-cfg-target');
+    btn.textContent = 'Salvo ✓';
+    setTimeout(() => { btn.textContent = 'Salvar Meta'; }, 1500);
   };
 
   shadow.getElementById('btn-toggle-clock').onclick = () => {
@@ -1211,10 +1663,13 @@
   };
 
   shadow.getElementById('btn-reset-tma').onclick = () => {
-    if (confirm('Zerar apenas os tempos acumulados de TMA de hoje?')) {
+    if (confirm('Zerar apenas os tempos acumulados de TMA e TME de hoje?')) {
       Object.values(interactions).forEach(v => {
         v.tmaSeconds = 0;
+        v.durationMs = 0;
+        v.activeDurationMs = 0;
         v.tmaFinalized = false;
+        v.tmaLogged = false;
         v.missingTicks = 0;
       });
       saveInteractions();
@@ -1358,7 +1813,7 @@
   });
   btnArgbUse.onclick = () => applyTheme('custom');
 
-  // ===== RENDERIZAÇÃO DE INTERAÇÕES + TMA =====
+  // ===== RENDERIZAÇÃO DE INTERAÇÕES + TMA OFICIAL (>= 70s) + TME + META =====
   const renderInteractions = () => {
     const auto = getAutoCounts();
     const chats = Math.max(0, auto.chat + (adjustments.chatOffset || 0));
@@ -1370,14 +1825,42 @@
     shadow.getElementById('sq-voice').textContent = voices;
     shadow.getElementById('mini-total').textContent = total;
 
-    const finalizedForTma = Object.values(interactions).filter(v => v.tmaFinalized && (v.tmaSeconds || 0) >= 10);
-    const totalTmaSec = finalizedForTma.reduce((acc, v) => acc + (v.tmaSeconds || 0), 0);
-    const avgTma = finalizedForTma.length ? Math.round(totalTmaSec / finalizedForTma.length) : 0;
-    const tmaStr = fmtTime(avgTma);
+    const all = Object.values(interactions);
+    const completedConvos = all.filter((v) => {
+      const durMs = v.durationMs || ((v.tmaSeconds || 0) * 1000);
+      return v.tmaFinalized && durMs >= CHECKMARK_THRESHOLD_MS;
+    });
 
-    shadow.getElementById('tma-val').textContent = tmaStr;
-    shadow.getElementById('mini-tma').textContent = tmaStr;
-    shadow.getElementById('tma-sub').textContent = `${finalizedForTma.length} ${finalizedForTma.length === 1 ? 'atendimento finalizado' : 'atendimentos finalizados'}`;
+    const sumDurationMs = completedConvos.reduce((acc, v) => acc + (v.durationMs || ((v.tmaSeconds || 0) * 1000)), 0);
+    const sumActiveMs = completedConvos.reduce((acc, v) => acc + (v.activeDurationMs || ((v.seconds || 0) * 1000)), 0);
+
+    const avgTmaSec = completedConvos.length ? Math.floor(sumDurationMs / (completedConvos.length * 1000)) : 0;
+    const avgTmeSec = completedConvos.length ? Math.floor(sumActiveMs / (completedConvos.length * 1000)) : 0;
+    const tmaStr = fmtTime(avgTmaSec);
+    const tmeStr = fmtTime(avgTmeSec);
+    const ind = getTmaIndicator(avgTmaSec);
+
+    const tmaValEl = shadow.getElementById('tma-val');
+    const miniTmaEl = shadow.getElementById('mini-tma');
+    tmaValEl.innerHTML = ind.symbol
+      ? `<span class="tma-ind" style="color:${ind.color};" title="${ind.label}">${ind.symbol}</span><span>${tmaStr}</span>`
+      : tmaStr;
+    miniTmaEl.innerHTML = ind.symbol
+      ? `<span style="color:${ind.color};font-size:11px;" title="${ind.label}">${ind.symbol}</span><span>${tmaStr}</span>`
+      : tmaStr;
+
+    shadow.getElementById('tme-val').textContent = `TME ativo: ${tmeStr}`;
+    shadow.getElementById('tma-sub').textContent = `${completedConvos.length} ${completedConvos.length === 1 ? 'completa (≥70s)' : 'completas (≥70s)'}`;
+
+    const countedList = all.filter(v => v.counted);
+    const recurrences = countedList.filter(v => v.isRecurrence).length;
+    const uniqueCount = Math.max(0, total - recurrences);
+    const target = config.dailyTarget || CONVERSATION_TARGET;
+    const goalPct = Math.min(100, Math.round((uniqueCount / target) * 100));
+
+    shadow.getElementById('goal-label').innerHTML = `Meta: <strong>${uniqueCount}/${target}</strong> (${goalPct}%)`;
+    shadow.getElementById('rec-label').innerHTML = `Recorrências: <strong>${recurrences}</strong>`;
+    shadow.getElementById('goal-fill').style.width = `${goalPct}%`;
 
     const valid = Object.entries(interactions).filter(([, v]) => v.counted);
     const list = shadow.getElementById('int-list');
@@ -1387,14 +1870,18 @@
     }
     list.innerHTML = valid
       .sort((a, b) => b[1].countedTs - a[1].countedTs)
-      .map(([, v]) => `
+      .map(([, v]) => {
+        const durSec = Math.floor((v.durationMs || ((v.tmaSeconds || 0) * 1000)) / 1000);
+        const recTag = v.isRecurrence ? ' • ↻ Recorr.' : '';
+        return `
         <div class="item">
           <div style="min-width:0;">
             <strong title="${v.name}">${v.channel === 'voice' ? '📞' : '💬'} ${v.name}</strong>
-            <small>${v.channel === 'voice' ? 'Voz' : 'Chat'} • ${v.countedAt}${v.tmaFinalized ? ' • TMA ' + fmtTime(v.tmaSeconds) : ' • Em andamento'}</small>
+            <small>${v.channel === 'voice' ? 'Voz' : 'Chat'} • ${v.countedAt}${v.tmaFinalized ? ' • TMA ' + fmtTime(durSec) : ' • Em andamento'}${recTag}</small>
           </div>
           <span class="check-badge" title="Contabilizada">✓</span>
-        </div>`).join('');
+        </div>`;
+      }).join('');
   };
 
   shadow.getElementById('btn-clear-int').onclick = () => {
@@ -1404,12 +1891,16 @@
       saveInteractions();
       saveAdjustments();
       document.querySelectorAll('.gc-pro-card-timer').forEach(el => el.remove());
+      document.querySelectorAll('.acd-interactions-list .interactions > *').forEach(c => {
+        delete c.dataset.gcProKey;
+        delete c.dataset.gcProJustArrived;
+      });
       renderInteractions();
       syncConfigInputs();
     }
   };
 
-  // ===== MONITORAMENTO (1s): RELÓGIO + INTERAÇÕES + TMA + AUTO-ENTRAR =====
+  // ===== MONITORAMENTO (1s): MOTOR V4 + RELÓGIO + TMA/TME + AUTO-ENTRAR =====
   const updateClock = () => {
     clockTimeEl.textContent = new Date().toLocaleTimeString('pt-BR', {
       hour: '2-digit', minute: '2-digit', second: '2-digit'
@@ -1417,58 +1908,89 @@
   };
 
   let tickCount = 0;
+  let lastTickTs = Date.now();
   let recSeconds = 0;
   let isCallRecording = false;
 
   window.__gcProInterval = setInterval(() => {
     tickCount += 1;
+    const now = Date.now();
+    const deltaMs = Math.min(2500, Math.max(0, now - lastTickTs));
+    lastTickTs = now;
+
     updateClock();
     ensureCopyBothButton();
+    bindDeepActivityListeners();
 
     if (isCallRecording) {
       recSeconds += 1;
+      const tStr = fmtTime(recSeconds);
       const rt = shadow.getElementById('rec-timer');
-      if (rt) rt.textContent = fmtTime(recSeconds);
+      const mt = shadow.getElementById('ai-mini-timer');
+      if (rt) rt.textContent = tStr;
+      if (mt) mt.innerHTML = `<span class="rec-dot"></span>${tStr}`;
     }
 
-    if (tickCount % 180 === 0) syncMetricsAPI();
+    if (tickCount % 180 === 0) {
+      syncMetricsAPI();
+      syncAnalyticsInteractionsAPI();
+    }
 
-    const active = detectActiveInteraction();
-    const rosterText = getRosterTextSnapshot();
+    const rosterList = document.querySelector('.acd-interactions-list .interactions');
+    const rosterCards = rosterList ? Array.from(rosterList.children).filter(el => el.offsetParent !== null) : [];
+    const presentKeys = new Set();
+
+    let activeInfo = null;
+    let currentRec = null;
+
+    for (const card of rosterCards) {
+      const info = extractCardData(card);
+      const { key, rec } = resolveInteractionRecord(info, now);
+      presentKeys.add(key);
+
+      rec.tmaFinalized = false;
+      rec.tmaLogged = false;
+      rec.missingTicks = 0;
+      rec.lastSeenTs = now;
+      rec.name = info.name || rec.name;
+      rec.rawName = info.rawName || rec.rawName;
+      rec.durationMs = Math.max(rec.durationMs || 0, now - rec.creationTime);
+      rec.tmaSeconds = Math.floor(rec.durationMs / 1000);
+
+      if (info.isSelected) {
+        activeInfo = info;
+        currentRec = rec;
+        delete card.dataset.gcProJustArrived;
+
+        rec.activeDurationMs = (rec.activeDurationMs || 0) + deltaMs;
+        rec.seconds = Math.floor(rec.activeDurationMs / 1000);
+
+        if (!rec.counted && rec.activeDurationMs >= CHECKMARK_THRESHOLD_MS) {
+          rec.counted = true;
+          rec.countedAt = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+          rec.countedTs = now;
+        }
+      } else if (rosterInitialized && !knownRosterKeys.has(key) && !rec.counted) {
+        card.dataset.gcProJustArrived = '1';
+      }
+
+      updateCardTimerBadge(card, rec);
+    }
+
+    knownRosterKeys = new Set(presentKeys);
+    rosterInitialized = true;
+
     const dot = shadow.getElementById('live-dot');
     const lbl = shadow.getElementById('live-label');
     const tmr = shadow.getElementById('live-timer');
 
-    let activeKey = null;
-    let currentRec = null;
-
-    if (active) {
-      const resolved = resolveInteractionRecord(active);
-      activeKey = resolved.key;
-      currentRec = resolved.rec;
-
-      currentRec.name = active.name;
-      currentRec.rawName = active.rawName || currentRec.rawName;
-      currentRec.lastSeenTs = Date.now();
-
-      if (!currentRec.counted) {
-        currentRec.seconds += 1;
-        if (currentRec.seconds >= THRESHOLD_SEC) {
-          currentRec.counted = true;
-          currentRec.countedAt = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-          currentRec.countedTs = Date.now();
-        }
-      }
-
-      updateCardTimerBadge(active.card, currentRec);
-
+    if (activeInfo && currentRec) {
       dot.classList.add('live');
+      lbl.textContent = `${activeInfo.channel === 'voice' ? '📞' : '💬'} ${activeInfo.name}`;
       if (currentRec.counted) {
-        lbl.textContent = `${active.channel === 'voice' ? '📞' : '💬'} ${active.name}`;
         tmr.textContent = '✓';
         tmr.classList.add('done');
       } else {
-        lbl.textContent = `${active.channel === 'voice' ? '📞' : '💬'} ${active.name}`;
         tmr.textContent = fmtTime(currentRec.seconds);
         tmr.classList.remove('done');
       }
@@ -1479,35 +2001,35 @@
       tmr.textContent = '00:00';
     }
 
-    Object.entries(interactions).forEach(([key, rec]) => {
-      if (rec.tmaFinalized) return;
-      const isCurrentlySelected = activeKey && activeKey === key;
-      const hint = (rec.rawName || rec.name || '').slice(0, 12);
-      const stillInRoster = hint && rosterText.includes(hint);
+    for (const [key, rec] of Object.entries(interactions)) {
+      if (rec.tmaFinalized || presentKeys.has(key)) continue;
 
-      if (isCurrentlySelected || stillInRoster) {
-        rec.tmaSeconds = (rec.tmaSeconds || 0) + 1;
-        rec.lastSeenTs = Date.now();
-        rec.missingTicks = 0;
-      } else {
-        rec.missingTicks = (rec.missingTicks || 0) + 1;
-        if (rec.missingTicks >= 3) {
-          rec.tmaFinalized = true;
+      rec.missingTicks = (rec.missingTicks || 0) + 1;
+      if (rec.missingTicks >= MISSING_GRACE_TICKS && !rec.tmaLogged) {
+        if (rec.creationTime) {
+          rec.durationMs = Math.max(rec.durationMs || 0, (rec.lastSeenTs || now) - rec.creationTime);
+          rec.tmaSeconds = Math.floor(rec.durationMs / 1000);
         }
+        rec.tmaFinalized = true;
+        rec.tmaLogged = true;
       }
-    });
+    }
 
-    tryAutoEnterUncounted(currentRec);
+    const autoState = tryAutoEnterUncounted(activeInfo, currentRec, rosterCards);
+    syncAutoEnterUI(autoState.waitingSec || 0, !!autoState.audioBusy, !!autoState.activeGuard, !!autoState.menuOpen);
+
     saveInteractions();
     renderInteractions();
   }, 1000);
 
-  // ===== ADA IA: CAPTURA INTERNA SEM COMPARTILHAMENTO + RESUMO OBJETIVO =====
+  // ===== ADA IA: CAPTURA INTERNA + RESUMO DETALHADO (COBRANÇA/DIRECIONAMENTO) =====
   const urlIn = shadow.getElementById('ai-url');
   const keyIn = shadow.getElementById('ai-key');
   const txtIn = shadow.getElementById('ai-input');
   const outEl = shadow.getElementById('ai-output');
   const btnRecCall = shadow.getElementById('btn-rec-call');
+  const btnRecCallMini = shadow.getElementById('btn-rec-call-mini');
+  const aiMiniTimer = shadow.getElementById('ai-mini-timer');
   const recStatusEl = shadow.getElementById('rec-status');
   urlIn.value = config.apiUrl;
   keyIn.value = config.apiKey;
@@ -1531,6 +2053,38 @@
   const getMimeType = () => {
     const types = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
     return types.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+  };
+
+  const setRecButtonsState = (mode) => {
+    if (mode === 'recording') {
+      btnRecCall.disabled = false;
+      btnRecCallMini.disabled = false;
+      btnRecCall.textContent = '⏹ Parar e Resumir';
+      btnRecCallMini.textContent = '⏹ Parar';
+      [btnRecCall, btnRecCallMini].forEach(b => {
+        b.classList.remove('anim-grad');
+        b.classList.add('rec');
+      });
+    } else if (mode === 'processing') {
+      btnRecCall.disabled = true;
+      btnRecCallMini.disabled = true;
+      btnRecCall.textContent = '⏳ Transcrevendo...';
+      btnRecCallMini.textContent = '⏳ Gerando...';
+      [btnRecCall, btnRecCallMini].forEach(b => {
+        b.classList.remove('rec');
+        b.classList.add('anim-grad');
+      });
+      aiMiniTimer.textContent = '⏳';
+    } else {
+      btnRecCall.disabled = false;
+      btnRecCallMini.disabled = false;
+      btnRecCall.textContent = '📞 Gravar Ligação';
+      btnRecCallMini.textContent = '📞 Gravar';
+      [btnRecCall, btnRecCallMini].forEach(b => {
+        b.classList.remove('rec');
+        b.classList.add('anim-grad');
+      });
+    }
   };
 
   const findGenesysRemoteAudioStream = () => {
@@ -1621,15 +2175,21 @@
             {
               role: 'system',
               content:
-                'Você é a ADA IA, assistente de registro de atendimento. Sua tarefa é gerar UM ÚNICO PARÁGRAFO curto, claro e objetivo em português, pronto para colar na tabulação, descartando conversas irrelevantes e excesso de detalhes.\n\n' +
-                'EXEMPLOS DO MODELO EXATO:\n' +
+                'Você é a ADA IA, assistente de registro de atendimento. Sua tarefa é gerar UM ÚNICO PARÁGRAFO claro, direto e bem estruturado em português, pronto para colar na tabulação.\n\n' +
+                'EXEMPLOS DE ESTILO:\n' +
                 'Exemplo 1: "Cliente entrou em contato cobrando atendimento, visto o mesmo encontrar-se dentro do prazo, informado e reforçado prazo ao cliente, o mesmo ciente. Por gentileza, verificar e priorizar."\n' +
                 'Exemplo 2: "Cliente entrou em contato informando que os serviços da Brisanet estão sem sinal. Ao ser questionado sobre a ativação da LED PON e a ocorrência de acidentes ou remoção de equipamento, o cliente negou qualquer incidente. Após verificar que a rota está normal, procedeu-se à reconfiguração e reinicialização do modem ONU, além de conectá-lo em outra tomada de energia. O cliente reportou que o acesso foi normalizado."\n\n' +
+                'O QUE SEMPRE DESCREVER COM CLAREZA QUANDO OCORRER NO ATENDIMENTO:\n' +
+                '- Motivo do contato e relato principal do cliente;\n' +
+                '- Verificações em sistema e procedimentos realizados;\n' +
+                '- Avisos de cobrança informados ao cliente (ex.: aviso de possível cobrança de taxa de visita técnica/improdutiva, valores de serviço/fatura, cobrança por dano ou remoção de equipamento, e se o cliente ficou ciente);\n' +
+                '- Direcionamentos e encaminhamentos feitos durante o atendimento (ex.: transferência ou direcionamento para outro setor, abertura de O.S./visita técnica, prazos informados ou orientações específicas passadas ao cliente);\n' +
+                '- Desfecho real (acesso normalizado, cliente ciente, encaminhado, finalizado ou ligação caiu/interrompida).\n\n' +
                 'REGRAS OBRIGATÓRIAS:\n' +
                 '1) Escreva SOMENTE um parágrafo corrido (sem tópicos, sem listas, sem títulos e sem quebras de linha).\n' +
-                '2) Vá direto ao ponto: motivo do contato, verificações/ações relevantes e desfecho (normalizou, ciente, encaminhado ou ligação caiu). Ignore saudações, repetições e detalhes irrelevantes.\n' +
+                '2) Descarte saudações, repetições e conversas irrelevantes, focando no que importa para o registro.\n' +
                 '3) Permita apenas número de contato caso seja relevante. NUNCA inclua nome do cliente, CPF, CNPJ, e-mail, endereço ou outros dados pessoais.\n' +
-                '4) Seja fiel ao que ocorreu, sem inventar procedimentos.'
+                '4) Seja fiel ao que ocorreu na conversa, sem inventar avisos, cobranças ou procedimentos que não foram mencionados.'
             },
             { role: 'user', content: safeText }
           ]
@@ -1638,18 +2198,17 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error?.message || 'Erro na API');
       outEl.textContent = data.choices[0].message.content.trim();
+      aiMiniTimer.textContent = '✓ Pronto';
     } catch (err) {
       outEl.textContent = 'Erro: ' + err.message;
+      aiMiniTimer.textContent = 'Erro';
     }
   };
 
   const stopCallAndProcess = async () => {
     if (!isCallRecording) return;
     isCallRecording = false;
-    btnRecCall.textContent = '⏳ Transcrevendo...';
-    btnRecCall.disabled = true;
-    btnRecCall.classList.remove('rec');
-    btnRecCall.classList.add('anim-grad');
+    setRecButtonsState('processing');
     recStatusEl.classList.remove('active');
     recStatusEl.innerHTML = '<span>⏳ Processando áudio...</span><strong id="rec-timer">' + fmtTime(recSeconds) + '</strong>';
 
@@ -1665,6 +2224,7 @@
 
       if (!micBlob && !remoteBlob) {
         outEl.textContent = 'Nenhum áudio capturado. Tente gravar novamente.';
+        aiMiniTimer.textContent = '00:00';
       } else {
         outEl.textContent = 'ADA IA transcrevendo a ligação...';
         const [attSegs, cliSegs] = await Promise.all([
@@ -1675,6 +2235,7 @@
         const merged = [...attSegs, ...cliSegs].sort((a, b) => a.start - b.start);
         if (!merged.length) {
           outEl.textContent = 'Não foi possível identificar falas no áudio gravado.';
+          aiMiniTimer.textContent = '00:00';
         } else {
           txtIn.value = merged
             .map(m => `[${fmtTime(m.start)}] ${m.speaker}: ${scrubPII(m.text, true)}`)
@@ -1684,20 +2245,25 @@
       }
     } catch (err) {
       outEl.textContent = 'Erro na transcrição: ' + err.message;
+      aiMiniTimer.textContent = 'Erro';
     } finally {
-      btnRecCall.disabled = false;
-      btnRecCall.textContent = '📞 Gravar Ligação';
+      setRecButtonsState('idle');
       recStatusEl.innerHTML = '<span>🎙 Entrada: Atendente • 🔊 Saída: Cliente</span><strong id="rec-timer">00:00</strong>';
     }
   };
 
-  btnRecCall.onclick = async () => {
+  const handleToggleCallRecording = async () => {
     if (isCallRecording) {
       await stopCallAndProcess();
       return;
     }
     if (!config.apiKey) {
       outEl.textContent = 'Configure sua API Key da Groq acima antes de gravar.';
+      if (config.aiMinimized) {
+        config.aiMinimized = false;
+        saveConfig();
+        applyMinimizedState();
+      }
       return;
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -1730,13 +2296,12 @@
       micRec.start(1000);
       if (remoteRec) remoteRec.start(1000);
 
-      btnRecCall.textContent = '⏹ Parar e Resumir';
-      btnRecCall.classList.remove('anim-grad');
-      btnRecCall.classList.add('rec');
+      setRecButtonsState('recording');
       recStatusEl.classList.add('active');
       recStatusEl.innerHTML = hasRemote
         ? '<span><span class="rec-dot"></span>🎙 Atendente + 🔊 Cliente</span><strong id="rec-timer">00:00</strong>'
         : '<span><span class="rec-dot"></span>🎙 Atendente (microfone)</span><strong id="rec-timer">00:00</strong>';
+      aiMiniTimer.innerHTML = '<span class="rec-dot"></span>00:00';
       outEl.textContent = hasRemote
         ? 'Gravando ligação (Atendente + Cliente). Clique em "Parar e Resumir" ao encerrar.'
         : 'Áudio interno do cliente não detectado nesta tela. Gravando microfone (Atendente).';
@@ -1748,14 +2313,19 @@
     }
   };
 
+  btnRecCall.onclick = handleToggleCallRecording;
+  btnRecCallMini.onclick = handleToggleCallRecording;
+
   shadow.getElementById('btn-summarize').onclick = () => runSummarize();
 
-  shadow.getElementById('btn-copy-ai').onclick = () => {
+  const copySummaryText = (btnEl, defaultText) => {
     navigator.clipboard.writeText(outEl.textContent);
-    const btn = shadow.getElementById('btn-copy-ai');
-    btn.textContent = 'Copiado!';
-    setTimeout(() => btn.textContent = 'Copiar Resumo', 1500);
+    btnEl.textContent = defaultText === '📋' ? '✓' : 'Copiado!';
+    setTimeout(() => { btnEl.textContent = defaultText; }, 1500);
   };
+
+  shadow.getElementById('btn-copy-ai').onclick = (e) => copySummaryText(e.currentTarget, 'Copiar Resumo');
+  shadow.getElementById('btn-copy-ai-mini').onclick = (e) => copySummaryText(e.currentTarget, '📋');
 
   // ===== INICIALIZAÇÃO =====
   applyTheme(config.theme);
@@ -1765,4 +2335,6 @@
   renderInteractions();
   renderMetrics();
   syncMetricsAPI();
+  syncAnalyticsInteractionsAPI();
+  bindDeepActivityListeners();
 })();
