@@ -15,7 +15,7 @@
   const END_OF_DAY_ISO = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + 1, 0, 0, 0, 0).toISOString();
   const ANALYTICS_INTERACTIONS_URL = `https://${location.hostname}/directory/#/analytics/agents/interactions/me?end=${encodeURIComponent(END_OF_DAY_ISO)}&mediaType=all&start=${encodeURIComponent(START_OF_DAY_ISO)}&tabId=1`;
 
-  const TODAY_KEY = 'gc_pro_interactions_v4_' + TODAY_STR;
+  const HISTORY_KEY = 'gc_pro_history_v5_' + TODAY_STR;
   const ADJ_KEY = 'gc_pro_adjustments_v1_' + TODAY_STR;
   const CFG_KEY = 'gc_pro_config_v3';
   const METRICS_KEY = 'gc_pro_metrics_v3';
@@ -24,12 +24,8 @@
   const CHECKMARK_THRESHOLD_MS = THRESHOLD_SEC * 1000;
   const TARGET_TMA_SECONDS = 15 * 60; // 15 min (900s) para indicador visual ▲ / ● / ▼
   const CONVERSATION_TARGET = 45; // Meta diária padrão
-  const MISSING_GRACE_TICKS = 3; // 3s ausente no DOM antes de encerrar
   const ACTIVITY_COOLDOWN_SEC = 4; // 4s sem clicar/digitar para começar a contar os 25s
   const AUTO_IDLE_SEC = 25; // 25s de espera após a carência de 4s
-  const RELOAD_GRACE_MS = 20 * 60 * 1000; // 20 min de tolerância para reabrir sessão após F5
-  const GENERIC_NAME_RE = /^(cliente(\s+anonimo)?|anonimo|visitante|interacao|usuario|desconhecido|sem\s+nome|nao\s+identificado)$/i;
-  const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
   const DASH_PIP_URL = 'https://script.google.com/a/macros/grupobrisanet.com.br/s/AKfycbysdYRZyX0strR8XbMVoc2UEKB6mHGzD8iugx1-O8_NFRkZJeiiulLpIlv4gA1fANp2/exec';
 
   const THEMES = {
@@ -104,7 +100,9 @@
     config.customArgb = { c1: '#ff0080', c2: '#7928ca', c3: '#00dfd8', alpha: 100, angle: 135 };
   }
 
-  let interactions = JSON.parse(localStorage.getItem(TODAY_KEY) || localStorage.getItem('gc_pro_interactions_v3_' + TODAY_STR) || '{}');
+  // ===== MOTOR DE CONTAGEM: Map(convEl) + HISTÓRICO PERSISTENTE + FILTRO POR TELEFONE =====
+  const conversationTimers = new Map(); // Chave: elemento HTML (convEl) -> tData
+  let completedHistory = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
   let adjustments = Object.assign({ chatOffset: 0, voiceOffset: 0 }, JSON.parse(localStorage.getItem(ADJ_KEY) || '{}'));
   let cachedMetrics = JSON.parse(localStorage.getItem(METRICS_KEY) || '{"updatedAt":null,"points":null,"items":[]}');
   let analyticsSupport = { total: null, chat: 0, voice: 0, updatedAt: null, loading: false };
@@ -116,7 +114,6 @@
   // ===== CONTROLE DE ATIVIDADE REAL DO USUÁRIO (SHADOW DOM + IFRAMES INTERNOS) =====
   let lastUserActivityTs = Date.now();
   let isAutoClicking = false;
-  let knownRosterKeys = new Set();
   let rosterInitialized = false;
   const boundTargets = new WeakSet();
   const KEY_EVENTS = ['keydown', 'keyup', 'input', 'beforeinput'];
@@ -241,7 +238,7 @@
   };
 
   const saveConfig = () => localStorage.setItem(CFG_KEY, JSON.stringify(config));
-  const saveInteractions = () => localStorage.setItem(TODAY_KEY, JSON.stringify(interactions));
+  const saveHistory = () => localStorage.setItem(HISTORY_KEY, JSON.stringify(completedHistory));
   const saveAdjustments = () => localStorage.setItem(ADJ_KEY, JSON.stringify(adjustments));
   const saveMetrics = () => localStorage.setItem(METRICS_KEY, JSON.stringify(cachedMetrics));
 
@@ -277,22 +274,11 @@
     };
   };
 
-  const normalizeText = (str) => (str || '')
-    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
-
-  const extractPhoneDigits = (text) => {
+  const extractPhoneNumber = (text) => {
     const m = (text || '').match(/(?:\+?55\s?)?(?:\(?\d{2}\)?\s?)?(?:9\d{4}|\d{4})-?\d{4}/);
-    if (!m) return null;
+    if (!m) return 'N/A';
     const digits = m[0].replace(/\D/g, '');
-    return digits.length >= 8 ? digits : null;
-  };
-
-  const buildClientKey = (rawName, phoneDigits) => {
-    if (phoneDigits) return `tel:${phoneDigits}`;
-    const norm = normalizeText(rawName);
-    if (norm.length >= 3 && !GENERIC_NAME_RE.test(norm)) return `name:${norm}`;
-    return null;
+    return digits.length >= 8 ? digits : 'N/A';
   };
 
   const scrubPII = (text, keepPhone = false) => {
@@ -533,19 +519,6 @@
         if (interactMs >= CHECKMARK_THRESHOLD_MS) {
           if (isVoice) voiceCount += 1;
           else chatCount += 1;
-
-          const cid = (conv.conversationId || '').toLowerCase();
-          if (cid) {
-            const localRec = interactions[`url:${cid}`] || interactions[`id:${cid}`] || Object.values(interactions).find(r => (r.interactionId || r.convUuid) === cid);
-            if (localRec && !localRec.tmaFinalized && conv.conversationEnd) {
-              const cStart = conv.conversationStart ? Date.parse(conv.conversationStart) : localRec.creationTime;
-              const cEnd = Date.parse(conv.conversationEnd);
-              if (cStart && cEnd > cStart) {
-                localRec.durationMs = Math.max(localRec.durationMs || 0, cEnd - cStart);
-                localRec.tmaSeconds = Math.floor(localRec.durationMs / 1000);
-              }
-            }
-          }
         }
       }
 
@@ -563,7 +536,7 @@
     }
   };
 
-  // ===== MOTOR DE CONTAGEM POR URL (RETORNO DE HIBERNAÇÃO = ↺ SEM DUPLICAR) =====
+  // ===== EXTRATOR DE CARD E VERIFICAÇÃO DE RECORRÊNCIA POR TELEFONE =====
   const isCardSelected = (card) => {
     if (!card) return false;
     return (
@@ -574,45 +547,7 @@
     );
   };
 
-  const extractInteractionUrlKey = (card, isSelected) => {
-    // 1) Tenta UUID nos atributos do card
-    if (card) {
-      for (const attr of Array.from(card.attributes || [])) {
-        if (/conv|interaction|id/i.test(attr.name)) {
-          const m = (attr.value || '').match(UUID_RE);
-          if (m) return { urlKey: `url:${m[0].toLowerCase()}`, interactionId: m[0].toLowerCase(), rawUrl: null };
-        }
-      }
-      const nested = card.querySelector('[data-conversation-id], [data-interaction-id]');
-      if (nested) {
-        const v = nested.getAttribute('data-conversation-id') || nested.getAttribute('data-interaction-id') || '';
-        const m = v.match(UUID_RE);
-        if (m) return { urlKey: `url:${m[0].toLowerCase()}`, interactionId: m[0].toLowerCase(), rawUrl: null };
-      }
-    }
-
-    // 2) Quando selecionada, lê diretamente da URL da página (fonte mais precisa do Genesys)
-    if (isSelected) {
-      const fullUrl = window.location.href;
-      const hashPath = (window.location.hash || '') + ' ' + (window.location.pathname || '');
-      const m = hashPath.match(UUID_RE);
-      if (m) {
-        return { urlKey: `url:${m[0].toLowerCase()}`, interactionId: m[0].toLowerCase(), rawUrl: fullUrl };
-      }
-      const cleanHash = (window.location.hash || '').split('?')[0].trim();
-      if (/interaction|conversation|chat|call/i.test(cleanHash) && cleanHash.length > 15) {
-        return { urlKey: `url:${cleanHash.toLowerCase()}`, interactionId: null, rawUrl: fullUrl };
-      }
-    }
-
-    return { urlKey: null, interactionId: null, rawUrl: null };
-  };
-
-  const extractCardData = (card) => {
-    const isSelected = isCardSelected(card);
-    const isVoice = !!card.querySelector('.roster-card-call, .acd-interaction-card-v2-voice') || /call|voice/i.test(card.className || '');
-    const channel = isVoice ? 'voice' : 'chat';
-
+  const getNameAndNumber = (card, isSelected) => {
     let rawName = '';
     if (isSelected) {
       const hdr = document.querySelector('.selected-interaction-container #interaction-header-participant-name');
@@ -627,135 +562,32 @@
       rawName = (details ? details.textContent : card.textContent || '').replace(/✓|↺|\b\d{2}:\d{2}\b/g, '').trim().split('\n')[0].trim().slice(0, 40);
     }
 
-    const phoneDigits = extractPhoneDigits(rawName) || extractPhoneDigits(card.textContent);
-    const { urlKey, interactionId, rawUrl } = extractInteractionUrlKey(card, isSelected);
-    const clientKey = buildClientKey(rawName, phoneDigits);
+    const phoneNumber = extractPhoneNumber(rawName) !== 'N/A'
+      ? extractPhoneNumber(rawName)
+      : extractPhoneNumber(card.textContent);
+
+    const isVoice = !!card.querySelector('.roster-card-call, .acd-interaction-card-v2-voice') || /call|voice/i.test(card.className || '');
+    const channel = isVoice ? 'voice' : 'chat';
     const name = scrubPII(rawName) || 'Interação';
 
-    return { card, isSelected, channel, rawName, name, phoneDigits, urlKey, interactionId, rawUrl, clientKey };
+    return { rawName, name, phoneNumber, channel };
   };
 
-  const hasPreviousCompletedForClient = (clientKey, excludeKey) => {
-    if (!clientKey) return false;
-    return Object.entries(interactions).some(([k, r]) => {
-      if (k === excludeKey) return false;
-      const durMs = r.durationMs || ((r.tmaSeconds || 0) * 1000);
-      return r.clientKey === clientKey && r.tmaFinalized && durMs >= CHECKMARK_THRESHOLD_MS;
-    });
-  };
-
-  const resolveInteractionRecord = (info, now, usedKeys, mountedKeys) => {
-    // 0) Se temos a URL exata da conversa, ela é a fonte máxima da verdade
-    if (info.urlKey) {
-      const existingByUrl = interactions[info.urlKey]
-        || (info.interactionId ? interactions[`id:${info.interactionId}`] : null);
-      const existingKey = interactions[info.urlKey]
-        ? info.urlKey
-        : (info.interactionId && interactions[`id:${info.interactionId}`] ? `id:${info.interactionId}` : null);
-
-      if (existingByUrl && existingKey && !usedKeys.has(existingKey)) {
-        const cardPrevKey = info.card?.dataset.gcProKey;
-
-        // Se o card tinha uma chave temporária (criada antes de clicar) diferente da URL real, remove a temporária
-        if (cardPrevKey && cardPrevKey !== existingKey && cardPrevKey.startsWith('tmp:') && interactions[cardPrevKey]) {
-          delete interactions[cardPrevKey];
-        }
-
-        // RETORNO DE HIBERNAÇÃO / MESMA URL: já estava finalizada e contabilizada antes -> marca com ↺ e não duplica
-        if (existingByUrl.tmaFinalized && existingByUrl.counted) {
-          existingByUrl.isReturnedUrl = true;
-        }
-
-        if (info.rawUrl) existingByUrl.interactionUrl = info.rawUrl;
-        if (info.interactionId && !existingByUrl.interactionId) existingByUrl.interactionId = info.interactionId;
-        if (info.card) info.card.dataset.gcProKey = existingKey;
-        return { key: existingKey, rec: existingByUrl };
-      }
-
-      // Se o card estava com chave temporária (tmp:) e agora descobrimos a URL real -> promove para urlKey
-      const cardPrevKey = info.card?.dataset.gcProKey;
-      if (cardPrevKey && cardPrevKey.startsWith('tmp:') && interactions[cardPrevKey] && !usedKeys.has(info.urlKey)) {
-        const promoted = interactions[cardPrevKey];
-        delete interactions[cardPrevKey];
-        promoted.interactionId = info.interactionId || promoted.interactionId;
-        promoted.interactionUrl = info.rawUrl || promoted.interactionUrl;
-        interactions[info.urlKey] = promoted;
-        if (info.card) info.card.dataset.gcProKey = info.urlKey;
-        return { key: info.urlKey, rec: promoted };
-      }
-    }
-
-    // 1) Vínculo direto já salvo neste card DOM
-    if (info.card && info.card.dataset.gcProKey && interactions[info.card.dataset.gcProKey]) {
-      const k = info.card.dataset.gcProKey;
-      if (!usedKeys.has(k)) {
-        const rec = interactions[k];
-        if (!rec.creationTime) rec.creationTime = now - ((rec.tmaSeconds || 0) * 1000);
-        return { key: k, rec };
-      }
-    }
-
-    // 2) Reconciliação pós-F5 por clientKey (SOMENTE se a chave NÃO estiver em uso por outro card montado)
-    if (info.clientKey && !info.urlKey) {
-      const candidates = Object.entries(interactions)
-        .filter(([k, r]) => {
-          if (usedKeys.has(k) || mountedKeys.has(k)) return false;
-          if (r.channel !== info.channel || r.clientKey !== info.clientKey) return false;
-          return !r.tmaFinalized || (now - (r.lastSeenTs || 0) <= RELOAD_GRACE_MS);
-        })
-        .sort((a, b) => (b[1].lastSeenTs || 0) - (a[1].lastSeenTs || 0));
-
-      if (candidates.length) {
-        const [foundKey, foundRec] = candidates[0];
-        if (!foundRec.creationTime) foundRec.creationTime = now - ((foundRec.tmaSeconds || 0) * 1000);
-        if (info.card) info.card.dataset.gcProKey = foundKey;
-        return { key: foundKey, rec: foundRec };
-      }
-    }
-
-    // 3) Novo registro independente (usa urlKey se disponível; senão tmp: com sufixo único)
-    const rand = Math.random().toString(36).slice(2, 6);
-    const newKey = (info.urlKey && !interactions[info.urlKey])
-      ? info.urlKey
-      : `tmp:${info.channel}:${info.clientKey || 'anon'}:${now}:${rand}`;
-
-    const isRecurrence = hasPreviousCompletedForClient(info.clientKey, newKey);
-
-    interactions[newKey] = {
-      interactionId: info.interactionId || null,
-      interactionUrl: info.rawUrl || null,
-      clientKey: info.clientKey || null,
-      phoneNumber: info.phoneDigits || 'N/A',
-      name: info.name,
-      rawName: info.rawName,
-      channel: info.channel,
-      creationTime: now,
-      durationMs: 0,
-      activeDurationMs: 0,
-      seconds: 0,
-      counted: false,
-      isReturnedUrl: false,
-      countedAt: null,
-      countedTs: 0,
-      lastSeenTs: now,
-      tmaSeconds: 0,
-      tmaFinalized: false,
-      tmaLogged: false,
-      missingTicks: 0,
-      isRecurrence
-    };
-    if (info.card) info.card.dataset.gcProKey = newKey;
-    return { key: newKey, rec: interactions[newKey] };
+  const isPhoneAlreadyCompletedToday = (phoneNumber) => {
+    if (!phoneNumber || phoneNumber === 'N/A') return false;
+    return completedHistory.some(conv =>
+      conv.phoneNumber === phoneNumber &&
+      (conv.duration >= CHECKMARK_THRESHOLD_MS || conv.counted)
+    );
   };
 
   // ===== AUTO-ENTRAR INTELIGENTE (TRAVA DE MENU + 4s CARÊNCIA + 25s ESPERA + EXCEÇÃO RECÉM-CAÍDA) =====
   const isRosterCardAlreadyCounted = (card) => {
+    const tData = conversationTimers.get(card);
+    if (tData && (tData.counted || tData.isRecurrence)) return true;
     const badge = card.querySelector('.gc-pro-card-timer');
     const txt = badge ? badge.textContent.trim() : '';
-    if (txt === '✓' || txt === '↺') return true;
-    const rec = card.dataset.gcProKey ? interactions[card.dataset.gcProKey] : null;
-    if (rec && (rec.counted || rec.isReturnedUrl)) return true;
-    return false;
+    return txt === '✓' || txt === '↺';
   };
 
   const clickRosterCard = (card) => {
@@ -769,7 +601,7 @@
     setTimeout(() => { isAutoClicking = false; }, 400);
   };
 
-  const tryAutoEnterUncounted = (activeInfo, currentRec, rosterCards) => {
+  const tryAutoEnterUncounted = (activeCard, currentData, rosterCards) => {
     if (!config.autoEnter) return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
     if (!rosterCards || !rosterCards.length) return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
 
@@ -789,7 +621,7 @@
 
     if (!uncountedOtherCards.length) return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
 
-    if (currentRec && !currentRec.counted && !currentRec.isReturnedUrl) {
+    if (currentData && !currentData.counted && !currentData.isRecurrence) {
       return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
     }
 
@@ -798,12 +630,12 @@
 
     const elapsedSec = Math.floor((now - lastUserActivityTs) / 1000);
 
-    if (activeInfo && elapsedSec < ACTIVITY_COOLDOWN_SEC) {
+    if (activeCard && elapsedSec < ACTIVITY_COOLDOWN_SEC) {
       return { waitingSec: 0, audioBusy: false, activeGuard: true, menuOpen: false };
     }
 
     const freshCard = uncountedOtherCards.find(c => c.dataset.gcProJustArrived === '1');
-    const allOthersCounted = uncountedOtherCards.length === 1 && (!currentRec || currentRec.counted || currentRec.isReturnedUrl);
+    const allOthersCounted = uncountedOtherCards.length === 1 && (!currentData || currentData.counted || currentData.isRecurrence);
 
     if (freshCard && allOthersCounted) {
       delete freshCard.dataset.gcProJustArrived;
@@ -812,7 +644,7 @@
       return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
     }
 
-    if (activeInfo) {
+    if (activeCard) {
       const idleSec = elapsedSec - ACTIVITY_COOLDOWN_SEC;
       if (idleSec < AUTO_IDLE_SEC) {
         return { waitingSec: AUTO_IDLE_SEC - idleSec, audioBusy: false, activeGuard: false, menuOpen: false };
@@ -826,9 +658,9 @@
     return { waitingSec: 0, audioBusy: false, activeGuard: false, menuOpen: false };
   };
 
-  // ===== INJEÇÃO 1: CRONÔMETRO PEQUENO NO CARD LATERAL (✓ NOVO | ↺ RETORNO MESMA URL) =====
-  const updateCardTimerBadge = (card, rec) => {
-    if (!card) return;
+  // ===== INJEÇÃO 1: CRONÔMETRO PEQUENO NO CARD LATERAL (✓ NOVO | ↺ RECORRÊNCIA) =====
+  const updateCardTimerBadge = (card, tData) => {
+    if (!card || !tData) return;
     if (getComputedStyle(card).position === 'static') card.style.position = 'relative';
     let badge = card.querySelector('.gc-pro-card-timer');
     if (!badge) {
@@ -837,16 +669,16 @@
       badge.style.cssText = 'position:absolute;top:2px;left:12px;font-size:10px;font-weight:700;line-height:1;pointer-events:none;z-index:5;font-family:Inter,system-ui,sans-serif;letter-spacing:0.3px;';
       card.appendChild(badge);
     }
-    if (rec.isReturnedUrl) {
+    if (tData.isRecurrence) {
       badge.textContent = '↺';
       badge.style.color = '#f59e0b';
       badge.style.fontSize = '12px';
-    } else if (rec.counted) {
+    } else if (tData.counted) {
       badge.textContent = '✓';
       badge.style.color = '#16a34a';
       badge.style.fontSize = '11px';
     } else {
-      badge.textContent = fmtTime(Math.floor((rec.activeDurationMs || (rec.seconds * 1000)) / 1000));
+      badge.textContent = fmtTime(Math.floor(tData.activeDurationMs / 1000));
       badge.style.color = '#475569';
       badge.style.fontSize = '10px';
     }
@@ -1515,7 +1347,7 @@
 
         <div class="cfg-group">
           <span class="cfg-title">Cálculo de TMA / TME</span>
-          <span class="note">TMA usa duração total (≥70s) desde a entrada na fila. Retorno da mesma URL marca ↺ sem duplicar.</span>
+          <span class="note">TMA usa duração total (≥70s) desde a entrada na fila. Recorrência por telefone marca ↺ sem duplicar.</span>
           <button id="btn-reset-tma" class="btn sec sm" style="align-self:flex-start;">Zerar Histórico de TMA</button>
         </div>
       </div>
@@ -1664,12 +1496,18 @@
     btn.addEventListener('click', () => togglePanelById(btn.dataset.toggle));
   });
 
-  // ===== CONFIGURAÇÕES =====
+  // ===== CONFIGURAÇÕES E CONTAGEM CONSOLIDADA =====
+  const getCombinedCountedItems = () => {
+    const fromHistory = completedHistory.filter(c => c.counted);
+    const fromActive = Array.from(conversationTimers.values()).filter(t => t.counted && !t.tmaLogged);
+    return [...fromHistory, ...fromActive];
+  };
+
   const getAutoCounts = () => {
-    const valid = Object.values(interactions).filter(v => v.counted);
+    const uniqueItems = getCombinedCountedItems().filter(c => !c.isRecurrence);
     return {
-      chat: valid.filter(v => v.channel === 'chat').length,
-      voice: valid.filter(v => v.channel === 'voice').length
+      chat: uniqueItems.filter(v => v.channel === 'chat').length,
+      voice: uniqueItems.filter(v => v.channel === 'voice').length
     };
   };
 
@@ -1713,15 +1551,8 @@
 
   shadow.getElementById('btn-reset-tma').onclick = () => {
     if (confirm('Zerar apenas os tempos acumulados de TMA e TME de hoje?')) {
-      Object.values(interactions).forEach(v => {
-        v.tmaSeconds = 0;
-        v.durationMs = 0;
-        v.activeDurationMs = 0;
-        v.tmaFinalized = false;
-        v.tmaLogged = false;
-        v.missingTicks = 0;
-      });
-      saveInteractions();
+      completedHistory = completedHistory.map(c => ({ ...c, duration: 0, activeDurationMs: 0 }));
+      saveHistory();
       renderInteractions();
     }
   };
@@ -1874,17 +1705,13 @@
     shadow.getElementById('sq-voice').textContent = voices;
     shadow.getElementById('mini-total').textContent = total;
 
-    const all = Object.values(interactions);
-    const completedConvos = all.filter((v) => {
-      const durMs = v.durationMs || ((v.tmaSeconds || 0) * 1000);
-      return v.tmaFinalized && durMs >= CHECKMARK_THRESHOLD_MS;
-    });
+    // TMA e TME: apenas conversas finalizadas no histórico com duration >= 70s
+    const completedForTma = completedHistory.filter(c => (c.duration || 0) >= CHECKMARK_THRESHOLD_MS);
+    const sumDurationMs = completedForTma.reduce((acc, c) => acc + (c.duration || 0), 0);
+    const sumActiveMs = completedForTma.reduce((acc, c) => acc + (c.activeDurationMs || 0), 0);
 
-    const sumDurationMs = completedConvos.reduce((acc, v) => acc + (v.durationMs || ((v.tmaSeconds || 0) * 1000)), 0);
-    const sumActiveMs = completedConvos.reduce((acc, v) => acc + (v.activeDurationMs || ((v.seconds || 0) * 1000)), 0);
-
-    const avgTmaSec = completedConvos.length ? Math.floor(sumDurationMs / (completedConvos.length * 1000)) : 0;
-    const avgTmeSec = completedConvos.length ? Math.floor(sumActiveMs / (completedConvos.length * 1000)) : 0;
+    const avgTmaSec = completedForTma.length ? Math.floor(sumDurationMs / (completedForTma.length * 1000)) : 0;
+    const avgTmeSec = completedForTma.length ? Math.floor(sumActiveMs / (completedForTma.length * 1000)) : 0;
     const tmaStr = fmtTime(avgTmaSec);
     const tmeStr = fmtTime(avgTmeSec);
     const ind = getTmaIndicator(avgTmaSec);
@@ -1899,37 +1726,37 @@
       : tmaStr;
 
     shadow.getElementById('tme-val').textContent = `TME ativo: ${tmeStr}`;
-    shadow.getElementById('tma-sub').textContent = `${completedConvos.length} ${completedConvos.length === 1 ? 'completa (≥70s)' : 'completas (≥70s)'}`;
+    shadow.getElementById('tma-sub').textContent = `${completedForTma.length} ${completedForTma.length === 1 ? 'completa (≥70s)' : 'completas (≥70s)'}`;
 
-    const countedList = all.filter(v => v.counted);
-    const recurrences = countedList.filter(v => v.isRecurrence).length;
-    const uniqueCount = Math.max(0, total - recurrences);
+    const allCounted = getCombinedCountedItems();
+    const recurrences = allCounted.filter(c => c.isRecurrence).length;
     const target = config.dailyTarget || CONVERSATION_TARGET;
-    const goalPct = Math.min(100, Math.round((uniqueCount / target) * 100));
+    const goalPct = Math.min(100, Math.round((total / target) * 100));
 
-    shadow.getElementById('goal-label').innerHTML = `Meta: <strong>${uniqueCount}/${target}</strong> (${goalPct}%)`;
+    shadow.getElementById('goal-label').innerHTML = `Meta: <strong>${total}/${target}</strong> (${goalPct}%)`;
     shadow.getElementById('rec-label').innerHTML = `Recorrências: <strong>${recurrences}</strong>`;
     shadow.getElementById('goal-fill').style.width = `${goalPct}%`;
 
-    const valid = Object.entries(interactions).filter(([, v]) => v.counted);
     const list = shadow.getElementById('int-list');
-    if (!valid.length) {
+    if (!allCounted.length) {
       list.innerHTML = '<div class="note" style="text-align:center;padding:12px 0;">Nenhuma interação atingiu 1m 10s hoje.</div>';
       return;
     }
-    list.innerHTML = valid
-      .sort((a, b) => b[1].countedTs - a[1].countedTs)
-      .map(([, v]) => {
-        const durSec = Math.floor((v.durationMs || ((v.tmaSeconds || 0) * 1000)) / 1000);
-        const recTag = v.isReturnedUrl ? ' • Retorno (mesma URL)' : (v.isRecurrence ? ' • ↻ Recorr.' : '');
-        const badgeHtml = v.isReturnedUrl
-          ? '<span class="check-badge ret" title="Retornou com a mesma URL (não contabilizada novamente)">↺</span>'
+
+    list.innerHTML = allCounted
+      .sort((a, b) => (b.countedTs || 0) - (a.countedTs || 0))
+      .map((v) => {
+        const durSec = Math.floor((v.duration || 0) / 1000);
+        const recTag = v.isRecurrence ? ' • Recorrência' : '';
+        const statusTxt = v.tmaLogged ? ` • TMA ${fmtTime(durSec)}` : ' • Em andamento';
+        const badgeHtml = v.isRecurrence
+          ? '<span class="check-badge ret" title="Recorrência (mesmo telefone hoje — não contabilizada novamente)">↺</span>'
           : '<span class="check-badge" title="Contabilizada">✓</span>';
         return `
         <div class="item">
           <div style="min-width:0;">
             <strong title="${v.name}">${v.channel === 'voice' ? '📞' : '💬'} ${v.name}</strong>
-            <small>${v.channel === 'voice' ? 'Voz' : 'Chat'} • ${v.countedAt}${v.tmaFinalized ? ' • TMA ' + fmtTime(durSec) : ' • Em andamento'}${recTag}</small>
+            <small>${v.channel === 'voice' ? 'Voz' : 'Chat'} • ${v.countedAt || ''}${statusTxt}${recTag}</small>
           </div>
           ${badgeHtml}
         </div>`;
@@ -1938,13 +1765,13 @@
 
   shadow.getElementById('btn-clear-int').onclick = () => {
     if (confirm('Zerar a contagem de interações e TMA de hoje?')) {
-      interactions = {};
+      conversationTimers.clear();
+      completedHistory = [];
       adjustments = { chatOffset: 0, voiceOffset: 0 };
-      saveInteractions();
+      saveHistory();
       saveAdjustments();
       document.querySelectorAll('.gc-pro-card-timer').forEach(el => el.remove());
       document.querySelectorAll('.acd-interactions-list .interactions > *').forEach(c => {
-        delete c.dataset.gcProKey;
         delete c.dataset.gcProJustArrived;
       });
       renderInteractions();
@@ -1952,7 +1779,7 @@
     }
   };
 
-  // ===== MONITORAMENTO (1s): MOTOR POR URL + RELÓGIO + TMA/TME + AUTO-ENTRAR =====
+  // ===== MONITORAMENTO (1s): Map(convEl) + cleanupTimers + TMA/TME + AUTO-ENTRAR =====
   const updateClock = () => {
     clockTimeEl.textContent = new Date().toLocaleTimeString('pt-BR', {
       hour: '2-digit', minute: '2-digit', second: '2-digit'
@@ -1990,66 +1817,113 @@
 
     const rosterList = document.querySelector('.acd-interactions-list .interactions');
     const rosterCards = rosterList ? Array.from(rosterList.children).filter(el => el.offsetParent !== null) : [];
-    const mountedKeys = new Set(rosterCards.map(c => c.dataset.gcProKey).filter(Boolean));
-    const presentKeys = new Set();
 
-    let activeInfo = null;
-    let currentRec = null;
+    let activeCard = null;
+    let currentData = null;
 
-    for (const card of rosterCards) {
-      const info = extractCardData(card);
-      const { key, rec } = resolveInteractionRecord(info, now, presentKeys, mountedKeys);
-      presentKeys.add(key);
+    // 1. Mapeamento por elemento HTML (convEl) no Map
+    for (const convEl of rosterCards) {
+      const selected = isCardSelected(convEl);
+      let tData = conversationTimers.get(convEl);
 
-      rec.tmaFinalized = false;
-      rec.tmaLogged = false;
-      rec.missingTicks = 0;
-      rec.lastSeenTs = now;
-      rec.name = info.name || rec.name;
-      rec.rawName = info.rawName || rec.rawName;
-      rec.durationMs = Math.max(rec.durationMs || 0, now - rec.creationTime);
-      rec.tmaSeconds = Math.floor(rec.durationMs / 1000);
+      if (!tData) {
+        const info = getNameAndNumber(convEl, selected);
+        const isRecurrence = isPhoneAlreadyCompletedToday(info.phoneNumber);
+        tData = {
+          name: info.name,
+          rawName: info.rawName,
+          phoneNumber: info.phoneNumber,
+          channel: info.channel,
+          creationTime: now,
+          activeDurationMs: 0,
+          counted: false,
+          countedAt: null,
+          countedTs: 0,
+          tmaLogged: false,
+          isRecurrence
+        };
+        conversationTimers.set(convEl, tData);
 
-      if (info.isSelected) {
-        activeInfo = info;
-        currentRec = rec;
-        delete card.dataset.gcProJustArrived;
-
-        rec.activeDurationMs = (rec.activeDurationMs || 0) + deltaMs;
-        rec.seconds = Math.floor(rec.activeDurationMs / 1000);
-
-        if (!rec.counted && rec.activeDurationMs >= CHECKMARK_THRESHOLD_MS) {
-          rec.counted = true;
-          rec.countedAt = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-          rec.countedTs = now;
+        if (rosterInitialized && !selected && !tData.isRecurrence) {
+          convEl.dataset.gcProJustArrived = '1';
         }
-      } else if (rosterInitialized && !knownRosterKeys.has(key) && !rec.counted && !rec.isReturnedUrl) {
-        card.dataset.gcProJustArrived = '1';
+      } else {
+        // Atualiza nome/telefone caso o cabeçalho carregue depois
+        const info = getNameAndNumber(convEl, selected);
+        if (info.name && info.name !== 'Interação') tData.name = info.name;
+        if (tData.phoneNumber === 'N/A' && info.phoneNumber !== 'N/A') {
+          tData.phoneNumber = info.phoneNumber;
+          if (!tData.counted) {
+            tData.isRecurrence = isPhoneAlreadyCompletedToday(tData.phoneNumber);
+          }
+        }
       }
 
-      updateCardTimerBadge(card, rec);
+      if (selected) {
+        activeCard = convEl;
+        currentData = tData;
+        delete convEl.dataset.gcProJustArrived;
+
+        tData.activeDurationMs += deltaMs;
+        if (!tData.counted && tData.activeDurationMs >= CHECKMARK_THRESHOLD_MS) {
+          tData.counted = true;
+          tData.countedAt = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+          tData.countedTs = now;
+        }
+      }
+
+      updateCardTimerBadge(convEl, tData);
     }
 
-    knownRosterKeys = new Set(presentKeys);
     rosterInitialized = true;
 
+    // 2. Fechamento (cleanupTimers): grava no localStorage com trava tmaLogged quando o elemento sai do DOM
+    for (const [convEl, tData] of conversationTimers.entries()) {
+      if (!document.body.contains(convEl)) {
+        if (!tData.tmaLogged) {
+          const duration = Math.max(0, now - tData.creationTime);
+          const isRecurrence = tData.isRecurrence || isPhoneAlreadyCompletedToday(tData.phoneNumber);
+
+          if (tData.counted || duration >= CHECKMARK_THRESHOLD_MS) {
+            completedHistory.push({
+              name: tData.name,
+              phoneNumber: tData.phoneNumber,
+              channel: tData.channel,
+              creationTime: tData.creationTime,
+              duration,
+              activeDurationMs: tData.activeDurationMs,
+              counted: tData.counted,
+              countedAt: tData.countedAt || new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+              countedTs: tData.countedTs || now,
+              tmaLogged: true,
+              isRecurrence
+            });
+            saveHistory();
+          }
+          tData.tmaLogged = true;
+        }
+        conversationTimers.delete(convEl);
+      }
+    }
+
+    // 3. Atualiza barra de status ao vivo
     const dot = shadow.getElementById('live-dot');
     const lbl = shadow.getElementById('live-label');
     const tmr = shadow.getElementById('live-timer');
 
-    if (activeInfo && currentRec) {
+    if (activeCard && currentData) {
       dot.classList.add('live');
-      lbl.textContent = `${activeInfo.channel === 'voice' ? '📞' : '💬'} ${activeInfo.name}`;
-      if (currentRec.isReturnedUrl) {
+      lbl.textContent = `${currentData.channel === 'voice' ? '📞' : '💬'} ${currentData.name}`;
+      if (currentData.isRecurrence) {
         tmr.textContent = '↺';
         tmr.classList.remove('done');
         tmr.classList.add('returned');
-      } else if (currentRec.counted) {
+      } else if (currentData.counted) {
         tmr.textContent = '✓';
         tmr.classList.remove('returned');
         tmr.classList.add('done');
       } else {
-        tmr.textContent = fmtTime(currentRec.seconds);
+        tmr.textContent = fmtTime(Math.floor(currentData.activeDurationMs / 1000));
         tmr.classList.remove('done', 'returned');
       }
     } else {
@@ -2059,28 +1933,13 @@
       tmr.textContent = '00:00';
     }
 
-    for (const [key, rec] of Object.entries(interactions)) {
-      if (rec.tmaFinalized || presentKeys.has(key)) continue;
-
-      rec.missingTicks = (rec.missingTicks || 0) + 1;
-      if (rec.missingTicks >= MISSING_GRACE_TICKS && !rec.tmaLogged) {
-        if (rec.creationTime) {
-          rec.durationMs = Math.max(rec.durationMs || 0, (rec.lastSeenTs || now) - rec.creationTime);
-          rec.tmaSeconds = Math.floor(rec.durationMs / 1000);
-        }
-        rec.tmaFinalized = true;
-        rec.tmaLogged = true;
-      }
-    }
-
-    const autoState = tryAutoEnterUncounted(activeInfo, currentRec, rosterCards);
+    const autoState = tryAutoEnterUncounted(activeCard, currentData, rosterCards);
     syncAutoEnterUI(autoState.waitingSec || 0, !!autoState.audioBusy, !!autoState.activeGuard, !!autoState.menuOpen);
 
-    saveInteractions();
     renderInteractions();
   }, 1000);
 
-  // ===== ADA IA: CAPTURA INTERNA + RESUMO DETALHADO (COBRANÇA/DIRECIONAMENTO) =====
+  // ===== ADA IA: RESUMO HUMANIZADO + CORREÇÃO DE PALAVRAS =====
   const urlIn = shadow.getElementById('ai-url');
   const keyIn = shadow.getElementById('ai-key');
   const txtIn = shadow.getElementById('ai-input');
@@ -2216,7 +2075,7 @@
     if (!raw) { outEl.textContent = 'Grave a ligação ou cole anotações antes de gerar o resumo.'; return; }
     if (!config.apiKey) { outEl.textContent = 'Informe sua API Key na configuração acima.'; return; }
 
-    const safeText = scrubPII(raw, true);
+    const safeText = scrubPII(raw, false);
     outEl.textContent = 'ADA IA gerando resumo...';
 
     try {
@@ -2228,26 +2087,21 @@
         },
         body: JSON.stringify({
           model: config.model,
-          temperature: 0.2,
+          temperature: 0.25,
           messages: [
             {
               role: 'system',
               content:
-                'Você é a ADA IA, assistente de registro de atendimento. Sua tarefa é gerar UM ÚNICO PARÁGRAFO claro, direto e bem estruturado em português, pronto para colar na tabulação.\n\n' +
-                'EXEMPLOS DE ESTILO:\n' +
+                'Você é a ADA IA, assistente de registro de atendimento. Escreva o resumo de forma natural, humanizada e objetiva, como um atendente explicando para outro colega da equipe o que aconteceu no chamado.\n\n' +
+                'EXEMPLOS DO TOM E ESTILO EXATOS:\n' +
                 'Exemplo 1: "Cliente entrou em contato cobrando atendimento, visto o mesmo encontrar-se dentro do prazo, informado e reforçado prazo ao cliente, o mesmo ciente. Por gentileza, verificar e priorizar."\n' +
                 'Exemplo 2: "Cliente entrou em contato informando que os serviços da Brisanet estão sem sinal. Ao ser questionado sobre a ativação da LED PON e a ocorrência de acidentes ou remoção de equipamento, o cliente negou qualquer incidente. Após verificar que a rota está normal, procedeu-se à reconfiguração e reinicialização do modem ONU, além de conectá-lo em outra tomada de energia. O cliente reportou que o acesso foi normalizado."\n\n' +
-                'O QUE SEMPRE DESCREVER COM CLAREZA QUANDO OCORRER NO ATENDIMENTO:\n' +
-                '- Motivo do contato e relato principal do cliente;\n' +
-                '- Verificações em sistema e procedimentos realizados;\n' +
-                '- Avisos de cobrança informados ao cliente (ex.: aviso de possível cobrança de taxa de visita técnica/improdutiva, valores de serviço/fatura, cobrança por dano ou remoção de equipamento, e se o cliente ficou ciente);\n' +
-                '- Direcionamentos e encaminhamentos feitos durante o atendimento (ex.: transferência ou direcionamento para outro setor, abertura de O.S./visita técnica, prazos informados ou orientações específicas passadas ao cliente);\n' +
-                '- Desfecho real (acesso normalizado, cliente ciente, encaminhado, finalizado ou ligação caiu/interrompida).\n\n' +
                 'REGRAS OBRIGATÓRIAS:\n' +
-                '1) Escreva SOMENTE um parágrafo corrido (sem tópicos, sem listas, sem títulos e sem quebras de linha).\n' +
-                '2) Descarte saudações, repetições e conversas irrelevantes, focando no que importa para o registro.\n' +
-                '3) Permita apenas número de contato caso seja relevante. NUNCA inclua nome do cliente, CPF, CNPJ, e-mail, endereço ou outros dados pessoais.\n' +
-                '4) Seja fiel ao que ocorreu na conversa, sem inventar avisos, cobranças ou procedimentos que não foram mencionados.'
+                '1) Corrija automaticamente erros de português, palavras trocadas pela transcrição de áudio e termos técnicos (ex.: ONU, LED PON, LOS, O.S., Brisanet, Wi-Fi, roteador).\n' +
+                '2) NÃO mencione dados pessoais (sem nome do cliente, sem CPF, sem CNPJ, sem telefone, sem e-mail e sem endereço). Apenas guie e conte de forma clara como o atendimento aconteceu.\n' +
+                '3) Escreva SOMENTE um único parágrafo corrido (sem tópicos, sem listas, sem títulos e sem quebras de linha).\n' +
+                '4) Deixe claro, quando ocorrer na conversa: o motivo do contato, os testes/verificações feitos, avisos de cobrança ou taxa informados ao cliente, direcionamentos/encaminhamentos para outro setor ou O.S., e o desfecho real (normalizou, ciente do prazo, encaminhado, ligação caiu, etc.).\n' +
+                '5) Seja fiel ao que aconteceu, sem inventar procedimentos ou informações que não estejam no texto.'
             },
             { role: 'user', content: safeText }
           ]
@@ -2296,7 +2150,7 @@
           aiMiniTimer.textContent = '00:00';
         } else {
           txtIn.value = merged
-            .map(m => `[${fmtTime(m.start)}] ${m.speaker}: ${scrubPII(m.text, true)}`)
+            .map(m => `[${fmtTime(m.start)}] ${m.speaker}: ${scrubPII(m.text, false)}`)
             .join('\n');
           await runSummarize();
         }
