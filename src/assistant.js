@@ -83,25 +83,29 @@
     'Total Talk Time': { label: 'Tempo Total de Conversa', type: 'high', min: 3600, mid: 10800, max: 18000, scaleMax: 21600 }
   };
 
+  let rawSavedCfg = {};
+  try { rawSavedCfg = JSON.parse(localStorage.getItem(CFG_KEY) || '{}'); } catch {}
+  delete rawSavedCfg.apiKey;
+  delete rawSavedCfg.apiUrl;
+  delete rawSavedCfg.model;
+  delete rawSavedCfg.aiMinimized;
+
   let config = Object.assign({
     theme: 'deepspace',
     customArgb: { c1: '#ff0080', c2: '#7928ca', c3: '#00dfd8', alpha: 100, angle: 135 },
     showClock: true,
     intMinimized: false,
-    aiMinimized: false,
     autoEnter: false,
-    dailyTarget: CONVERSATION_TARGET,
-    apiUrl: 'https://api.groq.com/openai/v1/chat/completions',
-    apiKey: '',
-    model: 'openai/gpt-oss-20b'
-  }, JSON.parse(localStorage.getItem(CFG_KEY) || '{}'));
+    dailyTarget: CONVERSATION_TARGET
+  }, rawSavedCfg);
 
   if (!config.customArgb) {
     config.customArgb = { c1: '#ff0080', c2: '#7928ca', c3: '#00dfd8', alpha: 100, angle: 135 };
   }
+  localStorage.setItem(CFG_KEY, JSON.stringify(config));
 
   // ===== MOTOR DE CONTAGEM: Map(convEl) + HISTÓRICO PERSISTENTE + FILTRO POR TELEFONE =====
-  const conversationTimers = new Map(); // Chave: elemento HTML (convEl) -> tData
+  const conversationTimers = new Map();
   let completedHistory = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
   let adjustments = Object.assign({ chatOffset: 0, voiceOffset: 0 }, JSON.parse(localStorage.getItem(ADJ_KEY) || '{}'));
   let cachedMetrics = JSON.parse(localStorage.getItem(METRICS_KEY) || '{"updatedAt":null,"points":null,"items":[]}');
@@ -753,10 +757,6 @@
         0%, 100% { box-shadow: 0 0 0 2px rgba(255,255,255,.85), 0 0 8px var(--accent); }
         50% { box-shadow: 0 0 0 3px #fff, 0 0 14px var(--accent); }
       }
-      @keyframes recBlink {
-        0%, 100% { opacity: 1; }
-        50% { opacity: .45; }
-      }
       .anim-grad {
         background: var(--grad);
         background-size: 260% 260%;
@@ -824,7 +824,6 @@
       }
       .panel.open { display: flex; }
       #panel-int, #panel-pip, #panel-met { resize: both; }
-      #panel-ai { height: auto; max-height: 620px; width: 380px; }
       #panel-vis { height: auto; max-height: 580px; width: 330px; }
       #panel-cfg { height: auto; width: 320px; }
       #panel-pip { width: 460px; height: 420px; }
@@ -845,19 +844,6 @@
       .mini-box.primary { border-color: var(--accent); }
       .mini-val { font-size: 17px; font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; line-height: 1; display: flex; align-items: center; gap: 4px; }
       .mini-lbl { font-size: 9.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
-
-      /* MODO MINIMIZADO: ADA IA (GRAVAÇÃO COMPACTA) */
-      #panel-ai.minimized {
-        width: 264px !important; height: auto !important;
-        min-width: 0 !important; min-height: 0 !important; resize: none !important;
-      }
-      #panel-ai.minimized .ai-full { display: none !important; }
-      .ai-mini { display: none; align-items: center; justify-content: space-between; gap: 8px; }
-      #panel-ai.minimized .ai-mini { display: flex; }
-      .ai-mini-timer {
-        font-size: 12px; font-weight: 800; color: var(--text); font-variant-numeric: tabular-nums;
-        display: flex; align-items: center; gap: 5px; white-space: nowrap;
-      }
 
       .p-head {
         display: flex; justify-content: space-between; align-items: center; flex-shrink: 0;
@@ -1010,15 +996,6 @@
       }
       .life-scales span strong { color: var(--text); font-weight: 600; }
 
-      /* ADA IA */
-      .rec-status {
-        background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
-        padding: 7px 10px; font-size: 11px; color: var(--muted);
-        display: flex; justify-content: space-between; align-items: center; gap: 6px;
-      }
-      .rec-status.active { border-color: var(--danger); color: var(--text); }
-      .rec-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); display: inline-block; margin-right: 5px; animation: recBlink 1s infinite; }
-
       /* ARGB CUSTOM STUDIO */
       .argb-box {
         background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
@@ -1065,27 +1042,21 @@
       .btn.sec { background: var(--surface); color: var(--text); border: 1px solid var(--border); text-shadow: none; }
       .btn.sec:hover { border-color: var(--accent); }
       .btn.sec.on { border-color: var(--accent); color: var(--accent); box-shadow: 0 0 8px rgba(56,189,248,.25); }
-      .btn.rec { background: var(--danger); text-shadow: none; }
       .btn.sm { padding: 5px 9px; font-size: 11px; }
       .row { display: flex; gap: 6px; align-items: center; flex-shrink: 0; flex-wrap: wrap; }
 
-      textarea, input {
+      input {
         width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
-        border-radius: 8px; padding: 7px 9px; font-size: 12px; font-family: inherit; resize: vertical;
+        border-radius: 8px; padding: 7px 9px; font-size: 12px; font-family: inherit;
       }
-      textarea:focus, input:focus { outline: none; border-color: var(--accent); }
+      input:focus { outline: none; border-color: var(--accent); }
       .note { font-size: 11px; color: var(--muted); line-height: 1.4; }
-      .summary-out {
-        background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
-        padding: 10px; font-size: 12px; line-height: 1.5; white-space: pre-wrap; min-height: 84px;
-      }
       .theme-card {
         display: flex; justify-content: space-between; align-items: center; padding: 10px 12px;
         border-radius: 10px; border: 1px solid var(--border); background: var(--surface); cursor: pointer;
       }
       .theme-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
       .preview-orb { width: 26px; height: 26px; border-radius: 50%; border: 1px solid rgba(255,255,255,.25); }
-      details summary { font-size: 11px; color: var(--muted); cursor: pointer; margin-bottom: 6px; }
     </style>
 
     <!-- RELÓGIO FLUTUANTE (H:M:S) -->
@@ -1213,48 +1184,6 @@
       </div>
     </div>
 
-    <!-- PAINEL: ADA IA (COM MODO MINIMIZADO) -->
-    <div id="panel-ai" class="panel" style="bottom: 88px; right: 392px;">
-      <div class="p-head anim-grad" data-drag="panel-ai">
-        <span class="p-title">✨ ADA IA • Resumo</span>
-        <div class="p-head-actions">
-          <button id="btn-ai-min" class="p-icon-btn" title="Minimizar / Expandir">—</button>
-          <button class="p-close" data-toggle="panel-ai">✕</button>
-        </div>
-      </div>
-      <div class="p-body">
-        <div class="ai-mini">
-          <button id="btn-rec-call-mini" class="btn anim-grad sm" style="flex:1;">📞 Gravar</button>
-          <span id="ai-mini-timer" class="ai-mini-timer">00:00</span>
-          <button id="btn-copy-ai-mini" class="btn sec sm" title="Copiar último resumo">📋</button>
-        </div>
-
-        <details class="ai-full">
-          <summary>⚙ Configurar API (Groq / OpenAI)</summary>
-          <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:6px;">
-            <input id="ai-url" placeholder="Endpoint URL" />
-            <input id="ai-key" type="password" placeholder="API Key (salva localmente)" />
-            <button id="ai-save-cfg" class="btn sec" style="padding:5px;">Salvar</button>
-          </div>
-        </details>
-
-        <div class="row ai-full">
-          <button id="btn-rec-call" class="btn anim-grad" style="flex:1;">📞 Gravar Ligação</button>
-          <button id="btn-clear-txt" class="btn sec">Limpar</button>
-        </div>
-
-        <div id="rec-status" class="rec-status ai-full">
-          <span>🎙 Entrada: Atendente • 🔊 Saída: Cliente</span>
-          <strong id="rec-timer">00:00</strong>
-        </div>
-
-        <textarea id="ai-input" class="ai-full" rows="5" placeholder="A transcrição da ligação aparecerá aqui (ou digite/cole anotações rápidas para a ADA IA gerar o resumo)."></textarea>
-        <button id="btn-summarize" class="btn anim-grad ai-full">Gerar Resumo</button>
-        <div id="ai-output" class="summary-out ai-full">O resumo pronto para tabulação aparecerá aqui.</div>
-        <button id="btn-copy-ai" class="btn sec ai-full">Copiar Resumo</button>
-      </div>
-    </div>
-
     <!-- PAINEL: VISUAIS + ARGB CUSTOM -->
     <div id="panel-vis" class="panel" style="bottom: 140px; right: 82px;">
       <div class="p-head anim-grad" data-drag="panel-vis">
@@ -1359,7 +1288,6 @@
       <div id="fab-stack" class="fab-stack">
         <button class="fab-sub active" data-toggle="panel-int" data-tip="Interações">📊</button>
         <button class="fab-sub" data-toggle="panel-met" data-tip="Métricas">📈</button>
-        <button class="fab-sub" data-toggle="panel-ai" data-tip="ADA IA">✨</button>
         <button class="fab-sub" data-toggle="panel-vis" data-tip="Visuais">🎨</button>
         <button class="fab-sub" data-toggle="panel-cfg" data-tip="Configurações">⚙️</button>
       </div>
@@ -1419,30 +1347,18 @@
   shadow.getElementById('btn-analytics-sync').onclick = () => syncAnalyticsInteractionsAPI();
   shadow.getElementById('btn-analytics-open').onclick = () => window.open(ANALYTICS_INTERACTIONS_URL, '_blank', 'noopener,noreferrer');
 
-  // ===== MINIMIZAR PAINÉIS (INTERAÇÕES E ADA IA) =====
+  // ===== MINIMIZAR PAINEL INTERAÇÕES =====
   const panelInt = shadow.getElementById('panel-int');
   const btnIntMin = shadow.getElementById('btn-int-min');
-  const panelAi = shadow.getElementById('panel-ai');
-  const btnAiMin = shadow.getElementById('btn-ai-min');
 
   const applyMinimizedState = () => {
     panelInt.classList.toggle('minimized', !!config.intMinimized);
     btnIntMin.textContent = config.intMinimized ? '▢' : '—';
     btnIntMin.title = config.intMinimized ? 'Expandir painel' : 'Minimizar (apenas Interações e TMA)';
-
-    panelAi.classList.toggle('minimized', !!config.aiMinimized);
-    btnAiMin.textContent = config.aiMinimized ? '▢' : '—';
-    btnAiMin.title = config.aiMinimized ? 'Expandir ADA IA' : 'Minimizar gravação';
   };
 
   btnIntMin.onclick = () => {
     config.intMinimized = !config.intMinimized;
-    saveConfig();
-    applyMinimizedState();
-  };
-
-  btnAiMin.onclick = () => {
-    config.aiMinimized = !config.aiMinimized;
     saveConfig();
     applyMinimizedState();
   };
@@ -1705,7 +1621,6 @@
     shadow.getElementById('sq-voice').textContent = voices;
     shadow.getElementById('mini-total').textContent = total;
 
-    // TMA e TME: apenas conversas finalizadas no histórico com duration >= 70s
     const completedForTma = completedHistory.filter(c => (c.duration || 0) >= CHECKMARK_THRESHOLD_MS);
     const sumDurationMs = completedForTma.reduce((acc, c) => acc + (c.duration || 0), 0);
     const sumActiveMs = completedForTma.reduce((acc, c) => acc + (c.activeDurationMs || 0), 0);
@@ -1788,8 +1703,6 @@
 
   let tickCount = 0;
   let lastTickTs = Date.now();
-  let recSeconds = 0;
-  let isCallRecording = false;
 
   window.__gcProInterval = setInterval(() => {
     tickCount += 1;
@@ -1800,15 +1713,6 @@
     updateClock();
     ensureCopyBothButton();
     bindDeepActivityListeners();
-
-    if (isCallRecording) {
-      recSeconds += 1;
-      const tStr = fmtTime(recSeconds);
-      const rt = shadow.getElementById('rec-timer');
-      const mt = shadow.getElementById('ai-mini-timer');
-      if (rt) rt.textContent = tStr;
-      if (mt) mt.innerHTML = `<span class="rec-dot"></span>${tStr}`;
-    }
 
     if (tickCount % 180 === 0) {
       syncMetricsAPI();
@@ -1848,7 +1752,6 @@
           convEl.dataset.gcProJustArrived = '1';
         }
       } else {
-        // Atualiza nome/telefone caso o cabeçalho carregue depois
         const info = getNameAndNumber(convEl, selected);
         if (info.name && info.name !== 'Interação') tData.name = info.name;
         if (tData.phoneNumber === 'N/A' && info.phoneNumber !== 'N/A') {
@@ -1938,306 +1841,6 @@
 
     renderInteractions();
   }, 1000);
-
-  // ===== ADA IA: RESUMO HUMANIZADO + CORREÇÃO DE PALAVRAS =====
-  const urlIn = shadow.getElementById('ai-url');
-  const keyIn = shadow.getElementById('ai-key');
-  const txtIn = shadow.getElementById('ai-input');
-  const outEl = shadow.getElementById('ai-output');
-  const btnRecCall = shadow.getElementById('btn-rec-call');
-  const btnRecCallMini = shadow.getElementById('btn-rec-call-mini');
-  const aiMiniTimer = shadow.getElementById('ai-mini-timer');
-  const recStatusEl = shadow.getElementById('rec-status');
-  urlIn.value = config.apiUrl;
-  keyIn.value = config.apiKey;
-
-  shadow.getElementById('ai-save-cfg').onclick = () => {
-    config.apiUrl = urlIn.value.trim();
-    config.apiKey = keyIn.value.trim();
-    saveConfig();
-    outEl.textContent = 'Configuração salva.';
-  };
-
-  shadow.getElementById('btn-clear-txt').onclick = () => {
-    txtIn.value = '';
-    outEl.textContent = 'O resumo pronto para tabulação aparecerá aqui.';
-  };
-
-  let micStream = null, remoteStream = null;
-  let micRec = null, remoteRec = null;
-  let micChunks = [], remoteChunks = [];
-
-  const getMimeType = () => {
-    const types = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
-    return types.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
-  };
-
-  const setRecButtonsState = (mode) => {
-    if (mode === 'recording') {
-      btnRecCall.disabled = false;
-      btnRecCallMini.disabled = false;
-      btnRecCall.textContent = '⏹ Parar e Resumir';
-      btnRecCallMini.textContent = '⏹ Parar';
-      [btnRecCall, btnRecCallMini].forEach(b => {
-        b.classList.remove('anim-grad');
-        b.classList.add('rec');
-      });
-    } else if (mode === 'processing') {
-      btnRecCall.disabled = true;
-      btnRecCallMini.disabled = true;
-      btnRecCall.textContent = '⏳ Transcrevendo...';
-      btnRecCallMini.textContent = '⏳ Gerando...';
-      [btnRecCall, btnRecCallMini].forEach(b => {
-        b.classList.remove('rec');
-        b.classList.add('anim-grad');
-      });
-      aiMiniTimer.textContent = '⏳';
-    } else {
-      btnRecCall.disabled = false;
-      btnRecCallMini.disabled = false;
-      btnRecCall.textContent = '📞 Gravar Ligação';
-      btnRecCallMini.textContent = '📞 Gravar';
-      [btnRecCall, btnRecCallMini].forEach(b => {
-        b.classList.remove('rec');
-        b.classList.add('anim-grad');
-      });
-    }
-  };
-
-  const findGenesysRemoteAudioStream = () => {
-    const tracks = [];
-    const scanDoc = (doc) => {
-      if (!doc) return;
-      doc.querySelectorAll('audio, video').forEach((el) => {
-        try {
-          if (el.srcObject && el.srcObject.getAudioTracks) {
-            el.srcObject.getAudioTracks().forEach((t) => {
-              if (t.readyState === 'live') tracks.push(t.clone());
-            });
-          }
-        } catch {}
-      });
-    };
-
-    scanDoc(document);
-    document.querySelectorAll('iframe').forEach((f) => {
-      try { scanDoc(f.contentDocument); } catch {}
-    });
-
-    return tracks.length ? new MediaStream(tracks) : null;
-  };
-
-  const stopRecorder = (rec, chunks) => new Promise((resolve) => {
-    if (!rec || rec.state === 'inactive') return resolve(null);
-    rec.onstop = () => {
-      const mime = rec.mimeType || 'audio/webm';
-      const blob = chunks.length ? new Blob(chunks, { type: mime }) : null;
-      resolve(blob && blob.size > 1500 ? blob : null);
-    };
-    rec.stop();
-  });
-
-  const transcribeTrack = async (blob, speakerLabel) => {
-    if (!blob) return [];
-    const sttUrl = config.apiUrl.replace(/\/chat\/completions\/?$/i, '/audio/transcriptions');
-    const sttModel = /openai\.com/i.test(sttUrl) ? 'whisper-1' : 'whisper-large-v3-turbo';
-
-    const fd = new FormData();
-    fd.append('file', blob, `${speakerLabel.toLowerCase()}.webm`);
-    fd.append('model', sttModel);
-    fd.append('language', 'pt');
-    fd.append('response_format', 'verbose_json');
-
-    const res = await fetch(sttUrl, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + config.apiKey },
-      body: fd
-    });
-
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error?.message || `Erro ao transcrever ${speakerLabel}`);
-
-    const segs = Array.isArray(data.segments) && data.segments.length
-      ? data.segments
-      : (data.text ? [{ start: 0, text: data.text, no_speech_prob: 0 }] : []);
-
-    return segs
-      .filter(s => (s.no_speech_prob ?? 0) < 0.72 && (s.text || '').trim().length > 1)
-      .map(s => ({
-        start: typeof s.start === 'number' ? s.start : 0,
-        speaker: speakerLabel,
-        text: s.text.trim()
-      }));
-  };
-
-  const runSummarize = async () => {
-    const raw = txtIn.value.trim();
-    if (!raw) { outEl.textContent = 'Grave a ligação ou cole anotações antes de gerar o resumo.'; return; }
-    if (!config.apiKey) { outEl.textContent = 'Informe sua API Key na configuração acima.'; return; }
-
-    const safeText = scrubPII(raw, false);
-    outEl.textContent = 'ADA IA gerando resumo...';
-
-    try {
-      const res = await fetch(config.apiUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer ' + config.apiKey
-        },
-        body: JSON.stringify({
-          model: config.model,
-          temperature: 0.25,
-          messages: [
-            {
-              role: 'system',
-              content:
-                'Você é a ADA IA, assistente de registro de atendimento. Escreva o resumo de forma natural, humanizada e objetiva, como um atendente explicando para outro colega da equipe o que aconteceu no chamado.\n\n' +
-                'EXEMPLOS DO TOM E ESTILO EXATOS:\n' +
-                'Exemplo 1: "Cliente entrou em contato cobrando atendimento, visto o mesmo encontrar-se dentro do prazo, informado e reforçado prazo ao cliente, o mesmo ciente. Por gentileza, verificar e priorizar."\n' +
-                'Exemplo 2: "Cliente entrou em contato informando que os serviços da Brisanet estão sem sinal. Ao ser questionado sobre a ativação da LED PON e a ocorrência de acidentes ou remoção de equipamento, o cliente negou qualquer incidente. Após verificar que a rota está normal, procedeu-se à reconfiguração e reinicialização do modem ONU, além de conectá-lo em outra tomada de energia. O cliente reportou que o acesso foi normalizado."\n\n' +
-                'REGRAS OBRIGATÓRIAS:\n' +
-                '1) Corrija automaticamente erros de português, palavras trocadas pela transcrição de áudio e termos técnicos (ex.: ONU, LED PON, LOS, O.S., Brisanet, Wi-Fi, roteador).\n' +
-                '2) NÃO mencione dados pessoais (sem nome do cliente, sem CPF, sem CNPJ, sem telefone, sem e-mail e sem endereço). Apenas guie e conte de forma clara como o atendimento aconteceu.\n' +
-                '3) Escreva SOMENTE um único parágrafo corrido (sem tópicos, sem listas, sem títulos e sem quebras de linha).\n' +
-                '4) Deixe claro, quando ocorrer na conversa: o motivo do contato, os testes/verificações feitos, avisos de cobrança ou taxa informados ao cliente, direcionamentos/encaminhamentos para outro setor ou O.S., e o desfecho real (normalizou, ciente do prazo, encaminhado, ligação caiu, etc.).\n' +
-                '5) Seja fiel ao que aconteceu, sem inventar procedimentos ou informações que não estejam no texto.'
-            },
-            { role: 'user', content: safeText }
-          ]
-        })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error?.message || 'Erro na API');
-      outEl.textContent = data.choices[0].message.content.trim();
-      aiMiniTimer.textContent = '✓ Pronto';
-    } catch (err) {
-      outEl.textContent = 'Erro: ' + err.message;
-      aiMiniTimer.textContent = 'Erro';
-    }
-  };
-
-  const stopCallAndProcess = async () => {
-    if (!isCallRecording) return;
-    isCallRecording = false;
-    setRecButtonsState('processing');
-    recStatusEl.classList.remove('active');
-    recStatusEl.innerHTML = '<span>⏳ Processando áudio...</span><strong id="rec-timer">' + fmtTime(recSeconds) + '</strong>';
-
-    try {
-      const [micBlob, remoteBlob] = await Promise.all([
-        stopRecorder(micRec, micChunks),
-        stopRecorder(remoteRec, remoteChunks)
-      ]);
-
-      if (micStream) micStream.getTracks().forEach(t => t.stop());
-      if (remoteStream) remoteStream.getTracks().forEach(t => t.stop());
-      micStream = null; remoteStream = null; micRec = null; remoteRec = null;
-
-      if (!micBlob && !remoteBlob) {
-        outEl.textContent = 'Nenhum áudio capturado. Tente gravar novamente.';
-        aiMiniTimer.textContent = '00:00';
-      } else {
-        outEl.textContent = 'ADA IA transcrevendo a ligação...';
-        const [attSegs, cliSegs] = await Promise.all([
-          transcribeTrack(micBlob, 'Atendente'),
-          transcribeTrack(remoteBlob, 'Cliente')
-        ]);
-
-        const merged = [...attSegs, ...cliSegs].sort((a, b) => a.start - b.start);
-        if (!merged.length) {
-          outEl.textContent = 'Não foi possível identificar falas no áudio gravado.';
-          aiMiniTimer.textContent = '00:00';
-        } else {
-          txtIn.value = merged
-            .map(m => `[${fmtTime(m.start)}] ${m.speaker}: ${scrubPII(m.text, false)}`)
-            .join('\n');
-          await runSummarize();
-        }
-      }
-    } catch (err) {
-      outEl.textContent = 'Erro na transcrição: ' + err.message;
-      aiMiniTimer.textContent = 'Erro';
-    } finally {
-      setRecButtonsState('idle');
-      recStatusEl.innerHTML = '<span>🎙 Entrada: Atendente • 🔊 Saída: Cliente</span><strong id="rec-timer">00:00</strong>';
-    }
-  };
-
-  const handleToggleCallRecording = async () => {
-    if (isCallRecording) {
-      await stopCallAndProcess();
-      return;
-    }
-    if (!config.apiKey) {
-      outEl.textContent = 'Configure sua API Key da Groq acima antes de gravar.';
-      if (config.aiMinimized) {
-        config.aiMinimized = false;
-        saveConfig();
-        applyMinimizedState();
-      }
-      return;
-    }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      outEl.textContent = 'O navegador/política da empresa bloqueou acesso ao microfone. Cole anotações abaixo e clique em "Gerar Resumo".';
-      return;
-    }
-
-    try {
-      outEl.textContent = 'Iniciando gravação...';
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      remoteStream = findGenesysRemoteAudioStream();
-
-      const hasRemote = !!remoteStream;
-      const mime = getMimeType();
-      const opts = mime ? { mimeType: mime } : undefined;
-
-      micChunks = [];
-      remoteChunks = [];
-
-      micRec = new MediaRecorder(micStream, opts);
-      micRec.ondataavailable = (e) => { if (e.data && e.data.size > 0) micChunks.push(e.data); };
-
-      if (hasRemote) {
-        remoteRec = new MediaRecorder(remoteStream, opts);
-        remoteRec.ondataavailable = (e) => { if (e.data && e.data.size > 0) remoteChunks.push(e.data); };
-      }
-
-      recSeconds = 0;
-      isCallRecording = true;
-      micRec.start(1000);
-      if (remoteRec) remoteRec.start(1000);
-
-      setRecButtonsState('recording');
-      recStatusEl.classList.add('active');
-      recStatusEl.innerHTML = hasRemote
-        ? '<span><span class="rec-dot"></span>🎙 Atendente + 🔊 Cliente</span><strong id="rec-timer">00:00</strong>'
-        : '<span><span class="rec-dot"></span>🎙 Atendente (microfone)</span><strong id="rec-timer">00:00</strong>';
-      aiMiniTimer.innerHTML = '<span class="rec-dot"></span>00:00';
-      outEl.textContent = hasRemote
-        ? 'Gravando ligação (Atendente + Cliente). Clique em "Parar e Resumir" ao encerrar.'
-        : 'Áudio interno do cliente não detectado nesta tela. Gravando microfone (Atendente).';
-    } catch (err) {
-      if (micStream) micStream.getTracks().forEach(t => t.stop());
-      if (remoteStream) remoteStream.getTracks().forEach(t => t.stop());
-      micStream = null; remoteStream = null;
-      outEl.textContent = 'Permissão de microfone bloqueada (' + err.name + '). Cole anotações acima e clique em "Gerar Resumo".';
-    }
-  };
-
-  btnRecCall.onclick = handleToggleCallRecording;
-  btnRecCallMini.onclick = handleToggleCallRecording;
-
-  shadow.getElementById('btn-summarize').onclick = () => runSummarize();
-
-  const copySummaryText = (btnEl, defaultText) => {
-    navigator.clipboard.writeText(outEl.textContent);
-    btnEl.textContent = defaultText === '📋' ? '✓' : 'Copiado!';
-    setTimeout(() => { btnEl.textContent = defaultText; }, 1500);
-  };
-
-  shadow.getElementById('btn-copy-ai').onclick = (e) => copySummaryText(e.currentTarget, 'Copiar Resumo');
-  shadow.getElementById('btn-copy-ai-mini').onclick = (e) => copySummaryText(e.currentTarget, '📋');
 
   // ===== INICIALIZAÇÃO =====
   applyTheme(config.theme);
